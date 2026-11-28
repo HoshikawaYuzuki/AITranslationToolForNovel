@@ -28,11 +28,11 @@ public sealed class TranslationJob
     /// <summary>Execution mode: ContextAware (BASI Story Memory) or Direct (baseline without memory/context).</summary>
     public TranslationMode Mode { get; set; } = TranslationMode.ContextAware;
 
-    /// <summary>Prompt template version identifier recorded for reproducible comparison.</summary>
+    /// <summary>Prompt template version identifier recorded for reproducible comparison ("basi-ctx-v1", "direct-v1", "legacy", "mixed").</summary>
     public string PromptVersion { get; set; } = "basi-ctx-v1";
 
-    /// <summary>Cumulative active AI translation processing duration in milliseconds.</summary>
-    public long ProcessingDurationMs { get; set; }
+    /// <summary>Cumulative active AI translation processing duration in milliseconds, or null when unmeasured (pending/legacy/mixed).</summary>
+    public long? ProcessingDurationMs { get; set; }
 
     /// <summary>Current lifecycle status.</summary>
     public JobStatus Status { get; set; } = JobStatus.Created;

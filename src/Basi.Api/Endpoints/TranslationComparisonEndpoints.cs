@@ -100,6 +100,14 @@ public static partial class TranslationComparisonEndpoints
                 if (job == null)
                     return Results.NotFound(new { error = "Translation job not found for this novel." });
 
+                if (!string.Equals(job.TargetLanguage, normLang, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Results.BadRequest(new
+                    {
+                        error = $"Job targetLanguage '{job.TargetLanguage}' does not match requested targetLanguage '{normLang}'."
+                    });
+                }
+
                 completedByOrder = job.TranslatedSegments
                     .Where(ts => ts.Status == SegmentStatus.Completed && !string.IsNullOrWhiteSpace(ts.TranslatedText))
                     .ToDictionary(ts => ts.Order, ts => ts.TranslatedText!);
@@ -432,7 +440,9 @@ public static partial class TranslationComparisonEndpoints
                     completionTokensDelta = contextJob.CompletionTokens - directJob.CompletionTokens,
                     totalTokensDelta = contextJob.TotalTokens - directJob.TotalTokens,
                     requestCountDelta = contextJob.RequestCount - directJob.RequestCount,
-                    processingDurationMsDelta = contextJob.ProcessingDurationMs - directJob.ProcessingDurationMs,
+                    processingDurationMsDelta = directJob.ProcessingDurationMs.HasValue && contextJob.ProcessingDurationMs.HasValue
+                        ? contextJob.ProcessingDurationMs.Value - directJob.ProcessingDurationMs.Value
+                        : (long?)null,
                     consistencyIssueDelta = contextIssues.Count - directIssues.Count,
                     differingSegmentCount = differingCount,
                     comparableCompletedSegmentCount = comparableCompletedCount
@@ -505,7 +515,7 @@ public static partial class TranslationComparisonEndpoints
             Model = model,
             Mode = mode,
             PromptVersion = TranslationContextBuilder.GetPromptVersion(mode),
-            ProcessingDurationMs = 0,
+            ProcessingDurationMs = null,
             Status = JobStatus.Queued,
             TotalSegments = orderedNovelSegments.Count,
             CompletedSegments = 0,

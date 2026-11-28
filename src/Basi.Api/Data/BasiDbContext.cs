@@ -70,13 +70,13 @@ public class BasiDbContext : IdentityDbContext<ApplicationUser, IdentityRole<Gui
             b.Property(j => j.Model).HasMaxLength(128).IsRequired();
             b.Property(j => j.ActualModel).HasMaxLength(128);
             b.Property(j => j.Mode).HasConversion<string>().HasMaxLength(32).IsRequired().HasDefaultValue(TranslationMode.ContextAware);
-            b.Property(j => j.PromptVersion).HasMaxLength(32).IsRequired().HasDefaultValue("basi-ctx-v1");
+            b.Property(j => j.PromptVersion).HasMaxLength(32).IsRequired().HasDefaultValue("legacy");
             b.Property(j => j.RequestCount).HasDefaultValue(0);
             b.Property(j => j.Status).HasConversion<string>().HasMaxLength(32).IsRequired();
             b.Property(j => j.PromptTokens).HasDefaultValue(0);
             b.Property(j => j.CompletionTokens).HasDefaultValue(0);
             b.Property(j => j.TotalTokens).HasDefaultValue(0);
-            b.Property(j => j.ProcessingDurationMs).HasDefaultValue(0L);
+            b.Property(j => j.ProcessingDurationMs).HasDefaultValue((long?)null).IsRequired(false);
             b.Property(j => j.CreatedAt).HasDefaultValueSql("now()");
             b.Property(j => j.UpdatedAt).HasDefaultValueSql("now()");
             b.HasIndex(j => j.OwnerId);

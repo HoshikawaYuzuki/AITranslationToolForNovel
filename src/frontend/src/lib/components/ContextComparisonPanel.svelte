@@ -127,9 +127,15 @@
     }
   }
 
-  function formatSigned(val: number, unit = ''): string {
+  function formatSigned(val: number | null | undefined, unit = ''): string {
+    if (val === null || val === undefined) return 'N/A';
     const sign = val > 0 ? '+' : '';
     return `${sign}${val.toLocaleString()}${unit}`;
+  }
+
+  function formatDuration(val: number | null | undefined): string {
+    if (val === null || val === undefined) return 'N/A';
+    return `${val.toLocaleString()} ms`;
   }
 </script>
 
@@ -207,7 +213,7 @@
             disabled={!activeJobId}
             class="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
           />
-          <span>Use active job translations</span>
+          <span>Use active job translations (same target language)</span>
         </label>
       </div>
     </div>
@@ -412,8 +418,8 @@
               </tr>
               <tr>
                 <td class="px-3 py-2 font-medium">Requests / Duration</td>
-                <td class="px-3 py-2 font-mono">{comparisonReport.directJob.requestCount ?? 0} req · {comparisonReport.directJob.processingDurationMs ?? 0} ms</td>
-                <td class="px-3 py-2 font-mono">{comparisonReport.contextAwareJob.requestCount ?? 0} req · {comparisonReport.contextAwareJob.processingDurationMs ?? 0} ms</td>
+                <td class="px-3 py-2 font-mono">{comparisonReport.directJob.requestCount ?? 0} req · {formatDuration(comparisonReport.directJob.processingDurationMs)}</td>
+                <td class="px-3 py-2 font-mono">{comparisonReport.contextAwareJob.requestCount ?? 0} req · {formatDuration(comparisonReport.contextAwareJob.processingDurationMs)}</td>
                 <td class="px-3 py-2 font-mono">{formatSigned(comparisonReport.deltas.requestCountDelta)} req · {formatSigned(comparisonReport.deltas.processingDurationMsDelta, ' ms')}</td>
               </tr>
               <tr>

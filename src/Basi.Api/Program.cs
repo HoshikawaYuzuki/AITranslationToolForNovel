@@ -726,7 +726,7 @@ app.MapPost("/api/translations", async (
         Model = model,
         Mode = translationMode,
         PromptVersion = TranslationContextBuilder.GetPromptVersion(translationMode),
-        ProcessingDurationMs = 0,
+        ProcessingDurationMs = null,
         Status = JobStatus.Queued,
         TotalSegments = novel.Segments.Count,
         CompletedSegments = 0,

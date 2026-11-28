@@ -56,7 +56,7 @@ export interface TranslationJobSummary {
   mode?: TranslationMode;
   promptVersion?: string;
   requestCount?: number;
-  processingDurationMs?: number;
+  processingDurationMs?: number | null;
   status: 'Created' | 'Queued' | 'Processing' | 'WaitingForApiKey' | 'Completed' | 'Failed' | 'Cancelled';
   totalSegments: number;
   completedSegments: number;
@@ -658,7 +658,7 @@ export interface TranslationComparisonReport {
     completionTokensDelta: number;
     totalTokensDelta: number;
     requestCountDelta: number;
-    processingDurationMsDelta: number;
+    processingDurationMsDelta: number | null;
     consistencyIssueDelta: number;
     differingSegmentCount: number;
     comparableCompletedSegmentCount: number;

@@ -858,7 +858,7 @@
           model={translationModel}
           apiKeyInput={jobApiKeyInput}
           {jobs}
-          activeJobId={activeJobDetail?.novelId === selectedNovel.id ? activeJobDetail.id : null}
+          activeJobId={activeJobDetail && activeJobDetail.novelId === selectedNovel.id && activeJobDetail.targetLanguage.trim().toLowerCase() === targetLanguage.trim().toLowerCase() ? activeJobDetail.id : null}
           onJobsChanged={fetchTranslationJobs}
         />
       {/key}
@@ -909,9 +909,7 @@
             </div>
             <div class="text-xs text-gray-500 font-mono mt-1">
               ID: {activeJobDetail.id}
-              {#if activeJobDetail.processingDurationMs !== undefined}
-                · Duration: {activeJobDetail.processingDurationMs} ms
-              {/if}
+              · Duration: {activeJobDetail.processingDurationMs === null || activeJobDetail.processingDurationMs === undefined ? 'N/A' : `${activeJobDetail.processingDurationMs} ms`}
             </div>
           </div>
 

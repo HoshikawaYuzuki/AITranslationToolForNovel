@@ -485,10 +485,8 @@ namespace Basi.Api.Migrations
                     b.Property<Guid>("OwnerId")
                         .HasColumnType("uuid");
 
-                    b.Property<long>("ProcessingDurationMs")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("bigint")
-                        .HasDefaultValue(0L);
+                    b.Property<long?>("ProcessingDurationMs")
+                        .HasColumnType("bigint");
 
                     b.Property<int>("PromptTokens")
                         .ValueGeneratedOnAdd()
@@ -500,7 +498,7 @@ namespace Basi.Api.Migrations
                         .ValueGeneratedOnAdd()
                         .HasMaxLength(32)
                         .HasColumnType("character varying(32)")
-                        .HasDefaultValue("basi-ctx-v1");
+                        .HasDefaultValue("legacy");
 
                     b.Property<string>("Provider")
                         .IsRequired()

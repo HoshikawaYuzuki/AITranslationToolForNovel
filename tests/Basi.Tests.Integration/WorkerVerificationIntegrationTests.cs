@@ -117,6 +117,7 @@ internal sealed class DelegateAiProvider : IAiProvider
         => _handler(request, ct);
 }
 
+[Collection("WorkerStaticState")]
 public class WorkerVerificationIntegrationTests
 {
     private static async Task<(Guid NovelId, Guid OwnerId, string GoogleId, string Email)> SeedNovelAsync(

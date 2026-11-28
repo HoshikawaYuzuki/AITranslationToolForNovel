@@ -180,11 +180,31 @@ public sealed class TranslationQueueWorker : BackgroundService
 
             if (job == null) return false;
 
+            var completedBeforeRun = await db.TranslatedSegments
+                .CountAsync(ts => ts.JobId == job.Id && ts.Status == SegmentStatus.Completed, ct);
+            var targetPromptVersion = TranslationContextBuilder.GetPromptVersion(job.Mode);
+            var hasPriorUnmeasuredOrDifferentPrompt = completedBeforeRun > 0
+                && (!string.Equals(job.PromptVersion, targetPromptVersion, StringComparison.Ordinal)
+                    || !job.ProcessingDurationMs.HasValue);
+            var isFreshLegacy = completedBeforeRun == 0
+                && string.Equals(job.PromptVersion, "legacy", StringComparison.OrdinalIgnoreCase);
+
+            // Never convert an unmeasured legacy/mixed null duration into a partial measured total.
+            var allowDurationRecording = !hasPriorUnmeasuredOrDifferentPrompt
+                && (job.ProcessingDurationMs.HasValue || completedBeforeRun == 0);
+            var currentPromptVersion = job.PromptVersion;
             var currentTotalTokens = job.TotalTokens;
             var currentRequestCount = job.RequestCount;
             var currentActualModel = job.ActualModel;
             var runStopwatch = Stopwatch.StartNew();
             long lastCommittedElapsedMs = 0;
+
+            (long? DeltaMs, long CapturedElapsedMs) CaptureDurationDelta()
+            {
+                if (!allowDurationRecording) return (null, 0L);
+                var elapsedNow = runStopwatch.ElapsedMilliseconds;
+                return (Math.Max(0L, elapsedNow - lastCommittedElapsedMs), elapsedNow);
+            }
 
             // F08: Register linked cancellation source for genuine in-flight cancellation
             using var jobCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -202,8 +222,9 @@ public sealed class TranslationQueueWorker : BackgroundService
                     if (!hasKey)
                     {
                         _logger.LogWarning("Job {JobId} paused: API key missing for provider {Provider}.", job.Id, job.Provider);
+                        var (pauseDelta, _) = CaptureDurationDelta();
                         await TryFencedPauseWaitingForKeyAsync(
-                            db, job.Id, currentLease, "API key is missing or invalid. Please provide your API key to resume.", ct);
+                            db, job.Id, currentLease, "API key is missing or invalid. Please provide your API key to resume.", ct, pauseDelta);
                         return true;
                     }
                 }
@@ -217,8 +238,8 @@ public sealed class TranslationQueueWorker : BackgroundService
                 if (pendingSegments.Count == 0)
                 {
                     var totalCount = await db.TranslatedSegments.CountAsync(ts => ts.JobId == job.Id, jobCts.Token);
-                    var elapsedDelta = Math.Max(0L, runStopwatch.ElapsedMilliseconds - lastCommittedElapsedMs);
-                    if (await TryFinalizeJobAsync(db, job.Id, currentLease, totalCount, totalCount > 0 ? 0 : 1, totalCount == 0 ? "Job has no segments to translate." : null, ct, elapsedDelta))
+                    var (finalEmptyDelta, _) = CaptureDurationDelta();
+                    if (await TryFinalizeJobAsync(db, job.Id, currentLease, totalCount, totalCount > 0 ? 0 : 1, totalCount == 0 ? "Job has no segments to translate." : null, ct, finalEmptyDelta))
                     {
                         apiKeyVault.RemoveJobKey(job.Id);
                     }
@@ -261,14 +282,16 @@ public sealed class TranslationQueueWorker : BackgroundService
                     if (remainingRunTime <= TimeSpan.Zero)
                     {
                         _logger.LogWarning("Job {JobId} exceeded active processing time limit ({Duration}). Halting further batches.", job.Id, effectiveRunDuration);
-                        await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded maximum processing time budget of {effectiveRunDuration.TotalMinutes:0.##} minutes.", apiKeyVault, ct);
+                        var (topTimeDelta, _) = CaptureDurationDelta();
+                        await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded maximum processing time budget of {effectiveRunDuration.TotalMinutes:0.##} minutes.", apiKeyVault, ct, topTimeDelta);
                         return true;
                     }
 
                     if (currentRequestCount >= MaxJobRequests)
                     {
                         _logger.LogWarning("Job {JobId} reached maximum request budget ({MaxRequests}). Halting further batches.", job.Id, MaxJobRequests);
-                        await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded maximum request budget of {MaxJobRequests} requests.", apiKeyVault, ct);
+                        var (reqDelta, _) = CaptureDurationDelta();
+                        await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded maximum request budget of {MaxJobRequests} requests.", apiKeyVault, ct, reqDelta);
                         return true;
                     }
 
@@ -276,7 +299,8 @@ public sealed class TranslationQueueWorker : BackgroundService
                     if (currentTotalTokens >= MaxJobTotalTokens)
                     {
                         _logger.LogWarning("Job {JobId} reached total token budget ({Budget}). Halting further batches.", job.Id, MaxJobTotalTokens);
-                        await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded total token budget of {MaxJobTotalTokens:N0} tokens.", apiKeyVault, ct);
+                        var (tokDelta, _) = CaptureDurationDelta();
+                        await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded total token budget of {MaxJobTotalTokens:N0} tokens.", apiKeyVault, ct, tokDelta);
                         return true;
                     }
 
@@ -453,7 +477,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                         _logger.LogWarning(
                             "Job {JobId} stopped by preflight token budget check: estimated batch tokens ({Estimated}) exceed remaining budget ({Remaining} of {Budget}).",
                             job.Id, estimatedBatchTokens, remainingBudget, MaxJobTotalTokens);
-                        var budgetElapsedDelta = Math.Max(0L, runStopwatch.ElapsedMilliseconds - lastCommittedElapsedMs);
+                        var (budgetElapsedDelta, _) = CaptureDurationDelta();
                         await TryFencedFailJobAsync(
                             db,
                             job.Id,
@@ -469,7 +493,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                     if (remainingRunTimeForCall <= TimeSpan.Zero)
                     {
                         _logger.LogWarning("Job {JobId} exceeded active processing time limit ({Duration}) before provider dispatch.", job.Id, effectiveRunDuration);
-                        var timeElapsedDelta = Math.Max(0L, runStopwatch.ElapsedMilliseconds - lastCommittedElapsedMs);
+                        var (timeElapsedDelta, _) = CaptureDurationDelta();
                         await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded maximum processing time budget of {effectiveRunDuration.TotalMinutes:0.##} minutes.", apiKeyVault, ct, timeElapsedDelta);
                         return true;
                     }
@@ -484,8 +508,9 @@ public sealed class TranslationQueueWorker : BackgroundService
                     catch (AiProviderError ex) when (ex.ErrorCode == AiErrorCode.InvalidApiKey)
                     {
                         _logger.LogWarning("Job {JobId} paused during processing: API key missing/invalid.", job.Id);
+                        var (pauseKeyDelta, _) = CaptureDurationDelta();
                         await TryFencedPauseWaitingForKeyAsync(
-                            db, job.Id, currentLease, "API key is missing or invalid. Please provide a valid API key to resume.", ct);
+                            db, job.Id, currentLease, "API key is missing or invalid. Please provide a valid API key to resume.", ct, pauseKeyDelta);
                         return true;
                     }
 
@@ -523,8 +548,20 @@ public sealed class TranslationQueueWorker : BackgroundService
 
                         var commitLease = NextLeaseTimestamp(currentLease);
                         var nextActualModel = !string.IsNullOrWhiteSpace(batchResult.ModelUsed) ? batchResult.ModelUsed : currentActualModel;
-                        var batchElapsedNow = runStopwatch.ElapsedMilliseconds;
-                        var batchDurationDelta = Math.Max(0L, batchElapsedNow - lastCommittedElapsedMs);
+                        var (batchDurationDelta, batchElapsedNow) = CaptureDurationDelta();
+
+                        string? nextPromptVersionOverride = null;
+                        if (batchResult.Translations.Count > 0)
+                        {
+                            var desiredPromptVersion = hasPriorUnmeasuredOrDifferentPrompt
+                                ? "mixed"
+                                : (isFreshLegacy ? targetPromptVersion : currentPromptVersion);
+                            if (!string.Equals(currentPromptVersion, desiredPromptVersion, StringComparison.Ordinal))
+                            {
+                                nextPromptVersionOverride = desiredPromptVersion;
+                            }
+                        }
+
                         var committed = await TryCommitBatchWithUsageAsync(
                             db,
                             job.Id,
@@ -537,14 +574,22 @@ public sealed class TranslationQueueWorker : BackgroundService
                             batch,
                             (segs, ts) => ApplySuccessToBatchSegments(segs, batchResult, ts),
                             ct,
-                            batchDurationDelta);
+                            batchDurationDelta,
+                            nextPromptVersionOverride);
                         if (!committed)
                         {
                             _logger.LogWarning("Lost lease or cancelled for job {JobId}; discarding stale worker batch results.", job.Id);
                             return true;
                         }
 
-                        lastCommittedElapsedMs = batchElapsedNow;
+                        if (allowDurationRecording)
+                        {
+                            lastCommittedElapsedMs = batchElapsedNow;
+                        }
+                        if (!string.IsNullOrWhiteSpace(nextPromptVersionOverride))
+                        {
+                            currentPromptVersion = nextPromptVersionOverride;
+                        }
                         currentLease = commitLease;
                         currentTotalTokens += batchResult.TotalTokens;
                         currentActualModel = nextActualModel;
@@ -554,7 +599,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                         if (currentTotalTokens >= MaxJobTotalTokens && segmentIndex < pendingSegments.Count)
                         {
                             _logger.LogWarning("Job {JobId} reached total token budget ({Budget}) after batch completion. Halting remaining segments.", job.Id, MaxJobTotalTokens);
-                            var postBudgetDelta = Math.Max(0L, runStopwatch.ElapsedMilliseconds - lastCommittedElapsedMs);
+                            var (postBudgetDelta, _) = CaptureDurationDelta();
                             await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded total token budget of {MaxJobTotalTokens:N0} tokens.", apiKeyVault, ct, postBudgetDelta);
                             return true;
                         }
@@ -566,21 +611,27 @@ public sealed class TranslationQueueWorker : BackgroundService
                     catch (OperationCanceledException) when (deadlineCts.IsCancellationRequested && !jobCts.IsCancellationRequested && !ct.IsCancellationRequested)
                     {
                         _logger.LogWarning("Job {JobId} active processing deadline elapsed during in-flight provider request.", job.Id);
-                        await RevertTranslatingBatchAndSetStatusAsync(
+                        var (deadlineDelta, _) = CaptureDurationDelta();
+                        var reverted = await RevertTranslatingBatchAndSetStatusAsync(
                             db,
                             job.Id,
                             currentLease,
                             batch,
                             JobStatus.Failed,
                             $"Job exceeded maximum processing time budget of {effectiveRunDuration.TotalMinutes:0.##} minutes.",
-                            ct);
-                        apiKeyVault.RemoveJobKey(job.Id);
+                            ct,
+                            deadlineDelta);
+                        if (reverted)
+                        {
+                            apiKeyVault.RemoveJobKey(job.Id);
+                        }
                         currentBatch = null;
                         return true;
                     }
                     catch (AiProviderError ex) when (ex.ErrorCode == AiErrorCode.InvalidApiKey)
                     {
                         _logger.LogWarning("Job {JobId} paused during processing: API key missing/invalid.", job.Id);
+                        var (invalidKeyDelta, _) = CaptureDurationDelta();
                         await RevertTranslatingBatchAndSetStatusAsync(
                             db,
                             job.Id,
@@ -588,7 +639,8 @@ public sealed class TranslationQueueWorker : BackgroundService
                             batch,
                             JobStatus.WaitingForApiKey,
                             "API key is missing or invalid. Please provide a valid API key to resume.",
-                            ct);
+                            ct,
+                            invalidKeyDelta);
                         currentBatch = null;
                         return true;
                     }
@@ -599,8 +651,7 @@ public sealed class TranslationQueueWorker : BackgroundService
 
                         var failLease = NextLeaseTimestamp(currentLease);
                         var nextActualModel = !string.IsNullOrWhiteSpace(ex.ModelUsed) ? ex.ModelUsed : currentActualModel;
-                        var failElapsedNow = runStopwatch.ElapsedMilliseconds;
-                        var failDurationDelta = Math.Max(0L, failElapsedNow - lastCommittedElapsedMs);
+                        var (failDurationDelta, failElapsedNow) = CaptureDurationDelta();
                         var committed = await TryCommitBatchWithUsageAsync(
                             db,
                             job.Id,
@@ -619,7 +670,10 @@ public sealed class TranslationQueueWorker : BackgroundService
                             _logger.LogWarning("Lost lease for job {JobId}; discarding stale batch error state.", job.Id);
                             return true;
                         }
-                        lastCommittedElapsedMs = failElapsedNow;
+                        if (allowDurationRecording)
+                        {
+                            lastCommittedElapsedMs = failElapsedNow;
+                        }
                         currentLease = failLease;
                         currentTotalTokens += ex.TotalTokens;
                         currentActualModel = nextActualModel;
@@ -631,8 +685,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                         _logger.LogError("Failed to translate batch starting at order {Order} for job {JobId}: {ErrorMessage}", batch[0].Order, job.Id, sanitizedError);
 
                         var failLease = NextLeaseTimestamp(currentLease);
-                        var failElapsedNow = runStopwatch.ElapsedMilliseconds;
-                        var failDurationDelta = Math.Max(0L, failElapsedNow - lastCommittedElapsedMs);
+                        var (failDurationDelta, failElapsedNow) = CaptureDurationDelta();
                         var committed = await TryCommitBatchWithUsageAsync(
                             db,
                             job.Id,
@@ -651,7 +704,10 @@ public sealed class TranslationQueueWorker : BackgroundService
                             _logger.LogWarning("Lost lease for job {JobId}; discarding stale batch error state.", job.Id);
                             return true;
                         }
-                        lastCommittedElapsedMs = failElapsedNow;
+                        if (allowDurationRecording)
+                        {
+                            lastCommittedElapsedMs = failElapsedNow;
+                        }
                         currentLease = failLease;
                         currentBatch = null;
                     }
@@ -665,7 +721,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                         .CountAsync(ts => ts.JobId == job.Id && ts.Status != SegmentStatus.Completed, ct);
 
                     var errorMsg = finalUncompletedCount == 0 ? null : $"{finalUncompletedCount} segment(s) failed translation.";
-                    var finalDurationDelta = Math.Max(0L, runStopwatch.ElapsedMilliseconds - lastCommittedElapsedMs);
+                    var (finalDurationDelta, _) = CaptureDurationDelta();
                     var finalized = await TryFinalizeJobAsync(db, job.Id, currentLease, totalCount, finalUncompletedCount, errorMsg, ct, finalDurationDelta);
                     if (finalized)
                     {
@@ -678,7 +734,8 @@ public sealed class TranslationQueueWorker : BackgroundService
             catch (OperationCanceledException) when (jobCts.IsCancellationRequested && !ct.IsCancellationRequested)
             {
                 _logger.LogInformation("Job {JobId} in-flight execution cancelled.", job.Id);
-                await HandleCancellationCleanupAsync(db, job.Id, currentLease, currentBatch, apiKeyVault);
+                var (cancelDelta, _) = CaptureDurationDelta();
+                await HandleCancellationCleanupAsync(db, job.Id, currentLease, currentBatch, apiKeyVault, cancelDelta);
                 return true;
             }
         }
@@ -772,16 +829,20 @@ public sealed class TranslationQueueWorker : BackgroundService
         Guid jobId,
         DateTime currentLease,
         string errorMessage,
-        CancellationToken ct)
+        CancellationToken ct,
+        long? durationDeltaMs = null)
     {
         var nextLease = NextLeaseTimestamp(currentLease);
         if (db.Database.IsRelational())
         {
+            var applyDuration = durationDeltaMs.HasValue;
+            var deltaVal = durationDeltaMs ?? 0L;
             var rows = await db.TranslationJobs
                 .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(j => j.Status, JobStatus.WaitingForApiKey)
                     .SetProperty(j => j.ErrorMessage, errorMessage)
+                    .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
                     .SetProperty(j => j.UpdatedAt, nextLease), ct);
             return rows > 0;
         }
@@ -792,6 +853,10 @@ public sealed class TranslationQueueWorker : BackgroundService
         if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease) return false;
         entity.Status = JobStatus.WaitingForApiKey;
         entity.ErrorMessage = errorMessage;
+        if (durationDeltaMs.HasValue)
+        {
+            entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
+        }
         entity.UpdatedAt = nextLease;
         await fenceDb.SaveChangesAsync(ct);
         return true;
@@ -804,17 +869,19 @@ public sealed class TranslationQueueWorker : BackgroundService
         string errorMessage,
         IApiKeyVault apiKeyVault,
         CancellationToken ct,
-        long durationDeltaMs = 0)
+        long? durationDeltaMs = null)
     {
         var nextLease = NextLeaseTimestamp(currentLease);
         if (db.Database.IsRelational())
         {
+            var applyDuration = durationDeltaMs.HasValue;
+            var deltaVal = durationDeltaMs ?? 0L;
             var rows = await db.TranslationJobs
                 .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(j => j.Status, JobStatus.Failed)
                     .SetProperty(j => j.ErrorMessage, errorMessage)
-                    .SetProperty(j => j.ProcessingDurationMs, j => j.ProcessingDurationMs + durationDeltaMs)
+                    .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
                     .SetProperty(j => j.UpdatedAt, nextLease), ct);
             if (rows > 0) apiKeyVault.RemoveJobKey(jobId);
             return rows > 0;
@@ -826,7 +893,10 @@ public sealed class TranslationQueueWorker : BackgroundService
         if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease) return false;
         entity.Status = JobStatus.Failed;
         entity.ErrorMessage = errorMessage;
-        entity.ProcessingDurationMs += durationDeltaMs;
+        if (durationDeltaMs.HasValue)
+        {
+            entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
+        }
         entity.UpdatedAt = nextLease;
         await fenceDb.SaveChangesAsync(ct);
         apiKeyVault.RemoveJobKey(jobId);
@@ -936,11 +1006,15 @@ public sealed class TranslationQueueWorker : BackgroundService
         IReadOnlyList<TranslatedSegment> batch,
         Action<IReadOnlyList<TranslatedSegment>, DateTime> applySegments,
         CancellationToken ct,
-        long durationDeltaMs = 0)
+        long? durationDeltaMs = null,
+        string? promptVersionOverride = null)
     {
         if (db.Database.IsRelational())
         {
             await using var tx = await db.Database.BeginTransactionAsync(ct);
+            var applyDuration = durationDeltaMs.HasValue;
+            var deltaVal = durationDeltaMs ?? 0L;
+            var applyPrompt = !string.IsNullOrWhiteSpace(promptVersionOverride);
             var rows = await db.TranslationJobs
                 .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
                 .ExecuteUpdateAsync(s => s
@@ -948,7 +1022,8 @@ public sealed class TranslationQueueWorker : BackgroundService
                     .SetProperty(j => j.PromptTokens, j => j.PromptTokens + promptDelta)
                     .SetProperty(j => j.CompletionTokens, j => j.CompletionTokens + completionDelta)
                     .SetProperty(j => j.TotalTokens, j => j.TotalTokens + totalDelta)
-                    .SetProperty(j => j.ProcessingDurationMs, j => j.ProcessingDurationMs + durationDeltaMs)
+                    .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
+                    .SetProperty(j => j.PromptVersion, j => applyPrompt ? promptVersionOverride! : j.PromptVersion)
                     .SetProperty(j => j.ActualModel, actualModel), ct);
 
             if (rows == 0)
@@ -990,7 +1065,14 @@ public sealed class TranslationQueueWorker : BackgroundService
         entity.PromptTokens += promptDelta;
         entity.CompletionTokens += completionDelta;
         entity.TotalTokens += totalDelta;
-        entity.ProcessingDurationMs += durationDeltaMs;
+        if (durationDeltaMs.HasValue)
+        {
+            entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
+        }
+        if (!string.IsNullOrWhiteSpace(promptVersionOverride))
+        {
+            entity.PromptVersion = promptVersionOverride;
+        }
         if (!string.IsNullOrWhiteSpace(actualModel)) entity.ActualModel = actualModel;
         entity.CompletedSegments = completed;
         entity.UpdatedAt = nextLease;
@@ -1011,31 +1093,35 @@ public sealed class TranslationQueueWorker : BackgroundService
         }
     }
 
-    private async Task RevertTranslatingBatchAndSetStatusAsync(
+    private async Task<bool> RevertTranslatingBatchAndSetStatusAsync(
         BasiDbContext db,
         Guid jobId,
         DateTime currentLease,
         IReadOnlyList<TranslatedSegment> batch,
         JobStatus targetStatus,
         string errorMessage,
-        CancellationToken ct)
+        CancellationToken ct,
+        long? durationDeltaMs = null)
     {
         var nextLease = NextLeaseTimestamp(currentLease);
         if (db.Database.IsRelational())
         {
             await using var tx = await db.Database.BeginTransactionAsync(ct);
+            var applyDuration = durationDeltaMs.HasValue;
+            var deltaVal = durationDeltaMs ?? 0L;
             var rows = await db.TranslationJobs
                 .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(j => j.Status, targetStatus)
                     .SetProperty(j => j.ErrorMessage, errorMessage)
+                    .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
                     .SetProperty(j => j.UpdatedAt, nextLease), ct);
 
             if (rows == 0)
             {
                 await tx.RollbackAsync(ct);
                 DiscardSegmentChanges(db, batch);
-                return;
+                return false;
             }
 
             foreach (var seg in batch)
@@ -1048,7 +1134,7 @@ public sealed class TranslationQueueWorker : BackgroundService
             }
             await db.SaveChangesAsync(ct);
             await tx.CommitAsync(ct);
-            return;
+            return true;
         }
 
         using var fenceScope = _scopeFactory.CreateScope();
@@ -1057,11 +1143,15 @@ public sealed class TranslationQueueWorker : BackgroundService
         if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease)
         {
             DiscardSegmentChanges(db, batch);
-            return;
+            return false;
         }
 
         entity.Status = targetStatus;
         entity.ErrorMessage = errorMessage;
+        if (durationDeltaMs.HasValue)
+        {
+            entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
+        }
         entity.UpdatedAt = nextLease;
         await fenceDb.SaveChangesAsync(ct);
 
@@ -1074,6 +1164,7 @@ public sealed class TranslationQueueWorker : BackgroundService
             }
         }
         await db.SaveChangesAsync(ct);
+        return true;
     }
 
     private async Task<bool> TryFinalizeJobAsync(
@@ -1084,13 +1175,15 @@ public sealed class TranslationQueueWorker : BackgroundService
         int finalUncompletedCount,
         string? errorMessage,
         CancellationToken ct,
-        long durationDeltaMs = 0)
+        long? durationDeltaMs = null)
     {
         var nextLease = NextLeaseTimestamp(currentLease);
         var targetStatus = finalUncompletedCount == 0 ? JobStatus.Completed : JobStatus.Failed;
 
         if (db.Database.IsRelational())
         {
+            var applyDuration = durationDeltaMs.HasValue;
+            var deltaVal = durationDeltaMs ?? 0L;
             var rows = finalUncompletedCount == 0
                 ? await db.TranslationJobs
                     .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
@@ -1098,14 +1191,14 @@ public sealed class TranslationQueueWorker : BackgroundService
                         .SetProperty(j => j.Status, JobStatus.Completed)
                         .SetProperty(j => j.CompletedSegments, totalSegments)
                         .SetProperty(j => j.ErrorMessage, (string?)null)
-                        .SetProperty(j => j.ProcessingDurationMs, j => j.ProcessingDurationMs + durationDeltaMs)
+                        .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
                         .SetProperty(j => j.UpdatedAt, nextLease), ct)
                 : await db.TranslationJobs
                     .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
                     .ExecuteUpdateAsync(s => s
                         .SetProperty(j => j.Status, JobStatus.Failed)
                         .SetProperty(j => j.ErrorMessage, errorMessage)
-                        .SetProperty(j => j.ProcessingDurationMs, j => j.ProcessingDurationMs + durationDeltaMs)
+                        .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
                         .SetProperty(j => j.UpdatedAt, nextLease), ct);
 
             return rows > 0;
@@ -1125,7 +1218,10 @@ public sealed class TranslationQueueWorker : BackgroundService
         {
             entity.ErrorMessage = errorMessage;
         }
-        entity.ProcessingDurationMs += durationDeltaMs;
+        if (durationDeltaMs.HasValue)
+        {
+            entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
+        }
         entity.UpdatedAt = nextLease;
         await fenceDb.SaveChangesAsync(ct);
         return true;
@@ -1136,49 +1232,100 @@ public sealed class TranslationQueueWorker : BackgroundService
         Guid jobId,
         DateTime currentLease,
         IReadOnlyList<TranslatedSegment>? activeBatch,
-        IApiKeyVault apiKeyVault)
+        IApiKeyVault apiKeyVault,
+        long? durationDeltaMs = null)
     {
         var nextLease = NextLeaseTimestamp(currentLease);
         if (db.Database.IsRelational())
         {
             await using var tx = await db.Database.BeginTransactionAsync(CancellationToken.None);
+            var applyDuration = durationDeltaMs.HasValue;
+            var deltaVal = durationDeltaMs ?? 0L;
+
             var rows = await db.TranslationJobs
-                .Where(j => j.Id == jobId && (j.Status == JobStatus.Cancelled || (j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)))
+                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(j => j.Status, JobStatus.Cancelled)
+                    .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
                     .SetProperty(j => j.UpdatedAt, nextLease), CancellationToken.None);
 
-            if (rows == 0)
+            if (rows > 0)
             {
-                await tx.RollbackAsync(CancellationToken.None);
-                if (activeBatch != null) DiscardSegmentChanges(db, activeBatch);
+                if (activeBatch != null)
+                {
+                    foreach (var seg in activeBatch)
+                    {
+                        if (seg.Status == SegmentStatus.Translating)
+                        {
+                            seg.Status = SegmentStatus.Pending;
+                            seg.UpdatedAt = nextLease;
+                        }
+                    }
+                    await db.SaveChangesAsync(CancellationToken.None);
+                }
+
+                await tx.CommitAsync(CancellationToken.None);
+                apiKeyVault.RemoveJobKey(jobId);
                 return;
             }
 
-            if (activeBatch != null)
+            // If /cancel API recorded Cancelled in DB while this worker's in-flight batch was translating,
+            // revert those Translating segments once under transaction and record the active duration delta.
+            var currentStatus = await db.TranslationJobs
+                .AsNoTracking()
+                .Where(j => j.Id == jobId)
+                .Select(j => (JobStatus?)j.Status)
+                .FirstOrDefaultAsync(CancellationToken.None);
+
+            if (currentStatus == JobStatus.Cancelled && activeBatch != null && activeBatch.Count > 0)
             {
-                foreach (var seg in activeBatch)
+                var translatingIds = activeBatch
+                    .Where(s => s.Status == SegmentStatus.Translating)
+                    .Select(s => s.Id)
+                    .ToList();
+
+                if (translatingIds.Count > 0)
                 {
-                    if (seg.Status == SegmentStatus.Translating)
+                    var revertedSegs = await db.TranslatedSegments
+                        .Where(ts => ts.JobId == jobId && translatingIds.Contains(ts.Id) && ts.Status == SegmentStatus.Translating)
+                        .ExecuteUpdateAsync(s => s
+                            .SetProperty(ts => ts.Status, SegmentStatus.Pending)
+                            .SetProperty(ts => ts.UpdatedAt, nextLease), CancellationToken.None);
+
+                    if (revertedSegs > 0)
                     {
-                        seg.Status = SegmentStatus.Pending;
-                        seg.UpdatedAt = nextLease;
+                        if (applyDuration)
+                        {
+                            await db.TranslationJobs
+                                .Where(j => j.Id == jobId && j.Status == JobStatus.Cancelled)
+                                .ExecuteUpdateAsync(s => s
+                                    .SetProperty(j => j.ProcessingDurationMs, j => (j.ProcessingDurationMs ?? 0L) + deltaVal)
+                                    .SetProperty(j => j.UpdatedAt, nextLease), CancellationToken.None);
+                        }
+
+                        DiscardSegmentChanges(db, activeBatch);
+                        await tx.CommitAsync(CancellationToken.None);
+                        apiKeyVault.RemoveJobKey(jobId);
+                        return;
                     }
                 }
-                await db.SaveChangesAsync(CancellationToken.None);
             }
 
-            await tx.CommitAsync(CancellationToken.None);
-            apiKeyVault.RemoveJobKey(jobId);
+            await tx.RollbackAsync(CancellationToken.None);
+            if (activeBatch != null) DiscardSegmentChanges(db, activeBatch);
             return;
         }
 
         using var fenceScope = _scopeFactory.CreateScope();
         var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
         var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, CancellationToken.None);
-        if (entity != null && (entity.Status == JobStatus.Cancelled || (entity.Status == JobStatus.Processing && entity.UpdatedAt == currentLease)))
+        if (entity != null && entity.Status == JobStatus.Processing && entity.UpdatedAt == currentLease)
         {
             entity.Status = JobStatus.Cancelled;
+            if (durationDeltaMs.HasValue)
+            {
+                entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
+            }
             entity.UpdatedAt = nextLease;
             await fenceDb.SaveChangesAsync(CancellationToken.None);
 
@@ -1195,6 +1342,39 @@ public sealed class TranslationQueueWorker : BackgroundService
                 await db.SaveChangesAsync(CancellationToken.None);
             }
             apiKeyVault.RemoveJobKey(jobId);
+        }
+        else if (entity != null && entity.Status == JobStatus.Cancelled && activeBatch != null && activeBatch.Count > 0)
+        {
+            var translatingIds = activeBatch
+                .Where(s => s.Status == SegmentStatus.Translating)
+                .Select(s => s.Id)
+                .ToList();
+
+            var translatingSegs = translatingIds.Count == 0
+                ? new List<TranslatedSegment>()
+                : await fenceDb.TranslatedSegments
+                    .Where(ts => ts.JobId == jobId && translatingIds.Contains(ts.Id) && ts.Status == SegmentStatus.Translating)
+                    .ToListAsync(CancellationToken.None);
+
+            if (translatingSegs.Count > 0)
+            {
+                foreach (var seg in translatingSegs)
+                {
+                    seg.Status = SegmentStatus.Pending;
+                    seg.UpdatedAt = nextLease;
+                }
+                if (durationDeltaMs.HasValue)
+                {
+                    entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
+                }
+                entity.UpdatedAt = nextLease;
+                await fenceDb.SaveChangesAsync(CancellationToken.None);
+                DiscardSegmentChanges(db, activeBatch);
+                apiKeyVault.RemoveJobKey(jobId);
+                return;
+            }
+
+            DiscardSegmentChanges(db, activeBatch);
         }
         else if (activeBatch != null)
         {
