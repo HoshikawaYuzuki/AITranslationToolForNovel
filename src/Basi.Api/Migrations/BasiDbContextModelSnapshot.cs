@@ -447,6 +447,9 @@ namespace Basi.Api.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<Guid?>("ActiveClaimId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("ActualModel")
                         .HasMaxLength(128)
                         .HasColumnType("character varying(128)");

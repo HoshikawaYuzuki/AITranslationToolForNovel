@@ -1166,4 +1166,180 @@ public sealed class TranslationComparisonIntegrationTests
             Assert.True(job.ProcessingDurationMs >= 10);
         }
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WorkerDuration_LostLeaseReclaimThenCancel_FencesStaleCleanupAndRecordsCurrentOnce(bool staleReturnsFirst)
+    {
+        var callSeq = 0;
+        var enteredA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var enteredB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gateA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gateB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var factory = new StoryMemoryTestFactory
+        {
+            EnableTestAuth = true,
+            ProviderSelector = (_, _) => new StoryMemoryDelegateProvider(async (req, ct) =>
+            {
+                var seq = Interlocked.Increment(ref callSeq);
+                if (seq == 1)
+                {
+                    enteredA.TrySetResult();
+                    await gateA.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    ct.ThrowIfCancellationRequested();
+                    return new AiResponse("[SEG:0] Stale A", 10, 10, 20, req.Model, FinishReason.Stop);
+                }
+
+                enteredB.TrySetResult();
+                await gateB.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                ct.ThrowIfCancellationRequested();
+                return new AiResponse("[SEG:0] Current B", 10, 10, 20, req.Model, FinishReason.Stop);
+            })
+        };
+
+        var (novelId, segments, ownerId, googleId, email) = await SeedNovelAsync(factory, new[] { "Lost lease cancel race target" });
+        var jobId = Guid.NewGuid();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            db.TranslationJobs.Add(new TranslationJob
+            {
+                Id = jobId,
+                OwnerId = ownerId,
+                NovelId = novelId,
+                TargetLanguage = "vi",
+                Provider = "mock",
+                Model = "mock-v1",
+                Mode = TranslationMode.Direct,
+                PromptVersion = "direct-v1",
+                ProcessingDurationMs = 100,
+                Status = JobStatus.Queued,
+                TotalSegments = 1,
+                CompletedSegments = 0,
+                CreatedAt = DateTime.UtcNow,
+                UpdatedAt = DateTime.UtcNow
+            });
+            db.TranslatedSegments.Add(new TranslatedSegment
+            {
+                Id = Guid.NewGuid(),
+                JobId = jobId,
+                SegmentId = segments[0].Id,
+                Order = 0,
+                SourceText = segments[0].Content,
+                Status = SegmentStatus.Pending,
+                UpdatedAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        // Separate cancellation registries simulate independent worker nodes / reclaim race (B005-02)
+        var regA = new Basi.Api.Services.JobCancellationRegistry();
+        var regB = factory.Services.GetRequiredService<IJobCancellationRegistry>();
+        var workerA = new TranslationQueueWorker(
+            factory.Services.GetRequiredService<IServiceScopeFactory>(),
+            factory.Services.GetRequiredService<ILogger<TranslationQueueWorker>>(),
+            regA,
+            "worker-A");
+        var workerB = new TranslationQueueWorker(
+            factory.Services.GetRequiredService<IServiceScopeFactory>(),
+            factory.Services.GetRequiredService<ILogger<TranslationQueueWorker>>(),
+            regB,
+            "worker-B");
+
+        var taskA = workerA.ProcessNextJobAsync(CancellationToken.None);
+        await enteredA.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Guid claimA;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            var job = await db.TranslationJobs.FirstAsync(j => j.Id == jobId);
+            Assert.NotNull(job.ActiveClaimId);
+            claimA = job.ActiveClaimId!.Value;
+            job.UpdatedAt = DateTime.UtcNow.AddMinutes(-6);
+            await db.SaveChangesAsync();
+        }
+
+        var taskB = workerB.ProcessNextJobAsync(CancellationToken.None);
+        await enteredB.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Guid claimB;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            var job = await db.TranslationJobs.AsNoTracking().FirstAsync(j => j.Id == jobId);
+            Assert.NotNull(job.ActiveClaimId);
+            Assert.NotEqual(claimA, job.ActiveClaimId);
+            claimB = job.ActiveClaimId!.Value;
+        }
+
+        // Ensure current worker B accumulates measurable elapsed duration prior to cancellation
+        await Task.Delay(35);
+
+        var client = CreateAuthedClient(factory, googleId, email);
+        var cancelRes = await SendWithCsrfAsync(factory, client, HttpMethod.Post, $"/api/translations/{jobId}/cancel");
+        Assert.Equal(HttpStatusCode.OK, cancelRes.StatusCode);
+        regA.TryCancelJob(jobId);
+
+        if (staleReturnsFirst)
+        {
+            gateA.TrySetResult();
+            Assert.True(await taskA);
+
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<BasiDbContext>();
+                var midJob = await db.TranslationJobs.Include(j => j.TranslatedSegments).AsNoTracking().FirstAsync(j => j.Id == jobId);
+                Assert.Equal(JobStatus.Cancelled, midJob.Status);
+                Assert.Equal(100, midJob.ProcessingDurationMs);
+                Assert.Equal(claimB, midJob.ActiveClaimId);
+                Assert.Equal(SegmentStatus.Translating, midJob.TranslatedSegments.Single().Status);
+            }
+
+            gateB.TrySetResult();
+            Assert.True(await taskB);
+
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<BasiDbContext>();
+                var finalJob = await db.TranslationJobs.Include(j => j.TranslatedSegments).AsNoTracking().FirstAsync(j => j.Id == jobId);
+                Assert.Equal(JobStatus.Cancelled, finalJob.Status);
+                Assert.True(finalJob.ProcessingDurationMs > 100, $"Expected current worker duration to be recorded after stale exit, got {finalJob.ProcessingDurationMs}");
+                Assert.Null(finalJob.ActiveClaimId);
+                Assert.Equal(SegmentStatus.Pending, finalJob.TranslatedSegments.Single().Status);
+            }
+        }
+        else
+        {
+            gateB.TrySetResult();
+            Assert.True(await taskB);
+
+            long durationAfterB;
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<BasiDbContext>();
+                var midJob = await db.TranslationJobs.Include(j => j.TranslatedSegments).AsNoTracking().FirstAsync(j => j.Id == jobId);
+                Assert.Equal(JobStatus.Cancelled, midJob.Status);
+                Assert.True(midJob.ProcessingDurationMs > 100, $"Expected current worker duration to be recorded, got {midJob.ProcessingDurationMs}");
+                Assert.Null(midJob.ActiveClaimId);
+                Assert.Equal(SegmentStatus.Pending, midJob.TranslatedSegments.Single().Status);
+                durationAfterB = midJob.ProcessingDurationMs!.Value;
+            }
+
+            gateA.TrySetResult();
+            Assert.True(await taskA);
+
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<BasiDbContext>();
+                var finalJob = await db.TranslationJobs.Include(j => j.TranslatedSegments).AsNoTracking().FirstAsync(j => j.Id == jobId);
+                Assert.Equal(JobStatus.Cancelled, finalJob.Status);
+                Assert.Equal(durationAfterB, finalJob.ProcessingDurationMs);
+                Assert.Null(finalJob.ActiveClaimId);
+                Assert.Equal(SegmentStatus.Pending, finalJob.TranslatedSegments.Single().Status);
+            }
+        }
+    }
 }

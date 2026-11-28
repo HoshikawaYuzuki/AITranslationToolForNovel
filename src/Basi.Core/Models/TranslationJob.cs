@@ -34,6 +34,9 @@ public sealed class TranslationJob
     /// <summary>Cumulative active AI translation processing duration in milliseconds, or null when unmeasured (pending/legacy/mixed).</summary>
     public long? ProcessingDurationMs { get; set; }
 
+    /// <summary>Internal worker claim generation token used to fence stale workers across lease loss and cancellation.</summary>
+    public Guid? ActiveClaimId { get; set; }
+
     /// <summary>Current lifecycle status.</summary>
     public JobStatus Status { get; set; } = JobStatus.Created;
 

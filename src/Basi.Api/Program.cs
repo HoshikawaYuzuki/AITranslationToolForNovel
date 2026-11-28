@@ -1001,6 +1001,7 @@ app.MapPost("/api/translations/{id:guid}/api-key", async (
     {
         job.Status = JobStatus.Queued;
         job.ErrorMessage = null;
+        job.ActiveClaimId = null;
         job.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
     }

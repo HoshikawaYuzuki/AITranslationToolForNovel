@@ -20,6 +20,21 @@ public sealed class TranslationQueueWorker : BackgroundService
     private readonly Basi.Core.Interfaces.IJobCancellationRegistry _cancellationRegistry;
     private readonly string _workerInstanceId;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string WorkerId, Guid JobId), byte> _activeJobClaims = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, SemaphoreSlim> _inMemoryFenceGates = new();
+
+    private static async Task<T> RunWithInMemoryJobLockAsync<T>(Guid jobId, CancellationToken ct, Func<Task<T>> action)
+    {
+        var gate = _inMemoryFenceGates.GetOrAdd(jobId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            return await action();
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
 
     internal static bool HasActiveClaim(Guid jobId) => _activeJobClaims.Keys.Any(k => k.JobId == jobId);
     internal static void ClearActiveClaims() => _activeJobClaims.Clear();
@@ -167,8 +182,9 @@ public sealed class TranslationQueueWorker : BackgroundService
 
         try
         {
+            var claimId = Guid.NewGuid();
             var currentLease = NextLeaseTimestamp(DateTime.UtcNow);
-            if (!await TryClaimJobAsync(db, candidate.Id, staleThreshold, currentLease, ct))
+            if (!await TryClaimJobAsync(db, candidate.Id, staleThreshold, currentLease, claimId, ct))
             {
                 return false;
             }
@@ -224,7 +240,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                         _logger.LogWarning("Job {JobId} paused: API key missing for provider {Provider}.", job.Id, job.Provider);
                         var (pauseDelta, _) = CaptureDurationDelta();
                         await TryFencedPauseWaitingForKeyAsync(
-                            db, job.Id, currentLease, "API key is missing or invalid. Please provide your API key to resume.", ct, pauseDelta);
+                            db, job.Id, currentLease, claimId, "API key is missing or invalid. Please provide your API key to resume.", ct, pauseDelta);
                         return true;
                     }
                 }
@@ -239,7 +255,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                 {
                     var totalCount = await db.TranslatedSegments.CountAsync(ts => ts.JobId == job.Id, jobCts.Token);
                     var (finalEmptyDelta, _) = CaptureDurationDelta();
-                    if (await TryFinalizeJobAsync(db, job.Id, currentLease, totalCount, totalCount > 0 ? 0 : 1, totalCount == 0 ? "Job has no segments to translate." : null, ct, finalEmptyDelta))
+                    if (await TryFinalizeJobAsync(db, job.Id, currentLease, claimId, totalCount, totalCount > 0 ? 0 : 1, totalCount == 0 ? "Job has no segments to translate." : null, ct, finalEmptyDelta))
                     {
                         apiKeyVault.RemoveJobKey(job.Id);
                     }
@@ -283,7 +299,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                     {
                         _logger.LogWarning("Job {JobId} exceeded active processing time limit ({Duration}). Halting further batches.", job.Id, effectiveRunDuration);
                         var (topTimeDelta, _) = CaptureDurationDelta();
-                        await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded maximum processing time budget of {effectiveRunDuration.TotalMinutes:0.##} minutes.", apiKeyVault, ct, topTimeDelta);
+                        await TryFencedFailJobAsync(db, job.Id, currentLease, claimId, $"Job exceeded maximum processing time budget of {effectiveRunDuration.TotalMinutes:0.##} minutes.", apiKeyVault, ct, topTimeDelta);
                         return true;
                     }
 
@@ -291,7 +307,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                     {
                         _logger.LogWarning("Job {JobId} reached maximum request budget ({MaxRequests}). Halting further batches.", job.Id, MaxJobRequests);
                         var (reqDelta, _) = CaptureDurationDelta();
-                        await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded maximum request budget of {MaxJobRequests} requests.", apiKeyVault, ct, reqDelta);
+                        await TryFencedFailJobAsync(db, job.Id, currentLease, claimId, $"Job exceeded maximum request budget of {MaxJobRequests} requests.", apiKeyVault, ct, reqDelta);
                         return true;
                     }
 
@@ -300,17 +316,24 @@ public sealed class TranslationQueueWorker : BackgroundService
                     {
                         _logger.LogWarning("Job {JobId} reached total token budget ({Budget}). Halting further batches.", job.Id, MaxJobTotalTokens);
                         var (tokDelta, _) = CaptureDurationDelta();
-                        await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded total token budget of {MaxJobTotalTokens:N0} tokens.", apiKeyVault, ct, tokDelta);
+                        await TryFencedFailJobAsync(db, job.Id, currentLease, claimId, $"Job exceeded total token budget of {MaxJobTotalTokens:N0} tokens.", apiKeyVault, ct, tokDelta);
                         return true;
                     }
 
                     // In-flight check if job was cancelled concurrently by user or lease was stolen
                     var jobState = await ReadLatestJobStateAsync(db, job.Id, ct);
 
-                    if (jobState == null || jobState.Status == JobStatus.Cancelled || jobCts.IsCancellationRequested)
+                    if (jobState == null || jobState.ActiveClaimId != claimId)
+                    {
+                        _logger.LogWarning("Lost lease claim for job {JobId} before batch selection; aborting stale worker.", job.Id);
+                        return true;
+                    }
+
+                    if (jobState.Status == JobStatus.Cancelled || jobCts.IsCancellationRequested)
                     {
                         _logger.LogInformation("Job {JobId} was cancelled by user.", job.Id);
-                        apiKeyVault.RemoveJobKey(job.Id);
+                        var (preBatchCancelDelta, _) = CaptureDurationDelta();
+                        await HandleCancellationCleanupAsync(db, job.Id, currentLease, claimId, currentBatch, apiKeyVault, preBatchCancelDelta);
                         return true;
                     }
 
@@ -336,7 +359,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                                 candidateSeg.Status = SegmentStatus.Failed;
                                 candidateSeg.ErrorMessage = $"Segment source text exceeds maximum supported length ({MaxSingleSegmentChars} characters).";
                                 candidateSeg.UpdatedAt = nextSegLease;
-                                var savedSeg = await TryFencedSaveOversizedSegmentFailureAsync(db, job.Id, currentLease, nextSegLease, candidateSeg, jobCts.Token);
+                                var savedSeg = await TryFencedSaveOversizedSegmentFailureAsync(db, job.Id, currentLease, nextSegLease, claimId, candidateSeg, jobCts.Token);
                                 if (!savedSeg)
                                 {
                                     _logger.LogWarning("Lost lease for job {JobId} while failing oversized segment.", job.Id);
@@ -369,7 +392,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                         {
                             _logger.LogWarning("Job {JobId} paused during processing: API key was revoked or cleared from RAM.", job.Id);
                             await TryFencedPauseWaitingForKeyAsync(
-                                db, job.Id, currentLease, "API key was removed or cleared from memory. Please provide your key to resume.", ct);
+                                db, job.Id, currentLease, claimId, "API key was removed or cleared from memory. Please provide your key to resume.", ct);
                             return true;
                         }
                     }
@@ -482,6 +505,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                             db,
                             job.Id,
                             currentLease,
+                            claimId,
                             $"Job exceeded total token budget of {MaxJobTotalTokens:N0} tokens (preflight estimated {estimatedBatchTokens:N0} tokens exceed remaining {remainingBudget:N0}).",
                             apiKeyVault,
                             ct,
@@ -494,7 +518,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                     {
                         _logger.LogWarning("Job {JobId} exceeded active processing time limit ({Duration}) before provider dispatch.", job.Id, effectiveRunDuration);
                         var (timeElapsedDelta, _) = CaptureDurationDelta();
-                        await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded maximum processing time budget of {effectiveRunDuration.TotalMinutes:0.##} minutes.", apiKeyVault, ct, timeElapsedDelta);
+                        await TryFencedFailJobAsync(db, job.Id, currentLease, claimId, $"Job exceeded maximum processing time budget of {effectiveRunDuration.TotalMinutes:0.##} minutes.", apiKeyVault, ct, timeElapsedDelta);
                         return true;
                     }
 
@@ -510,13 +534,13 @@ public sealed class TranslationQueueWorker : BackgroundService
                         _logger.LogWarning("Job {JobId} paused during processing: API key missing/invalid.", job.Id);
                         var (pauseKeyDelta, _) = CaptureDurationDelta();
                         await TryFencedPauseWaitingForKeyAsync(
-                            db, job.Id, currentLease, "API key is missing or invalid. Please provide a valid API key to resume.", ct, pauseKeyDelta);
+                            db, job.Id, currentLease, claimId, "API key is missing or invalid. Please provide a valid API key to resume.", ct, pauseKeyDelta);
                         return true;
                     }
 
                     // Mark batch as Translating & advance lease atomically with fencing check
                     var dispatchLease = NextLeaseTimestamp(currentLease);
-                    if (!await TryMarkBatchTranslatingAndIncrementRequestAsync(db, job.Id, currentLease, dispatchLease, batch, jobCts.Token))
+                    if (!await TryMarkBatchTranslatingAndIncrementRequestAsync(db, job.Id, currentLease, dispatchLease, claimId, batch, jobCts.Token))
                     {
                         _logger.LogWarning("Lost lease or cancelled for job {JobId} before calling AI provider.", job.Id);
                         return true;
@@ -567,6 +591,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                             job.Id,
                             currentLease,
                             commitLease,
+                            claimId,
                             batchResult.PromptTokens,
                             batchResult.CompletionTokens,
                             batchResult.TotalTokens,
@@ -600,7 +625,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                         {
                             _logger.LogWarning("Job {JobId} reached total token budget ({Budget}) after batch completion. Halting remaining segments.", job.Id, MaxJobTotalTokens);
                             var (postBudgetDelta, _) = CaptureDurationDelta();
-                            await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded total token budget of {MaxJobTotalTokens:N0} tokens.", apiKeyVault, ct, postBudgetDelta);
+                            await TryFencedFailJobAsync(db, job.Id, currentLease, claimId, $"Job exceeded total token budget of {MaxJobTotalTokens:N0} tokens.", apiKeyVault, ct, postBudgetDelta);
                             return true;
                         }
                     }
@@ -616,6 +641,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                             db,
                             job.Id,
                             currentLease,
+                            claimId,
                             batch,
                             JobStatus.Failed,
                             $"Job exceeded maximum processing time budget of {effectiveRunDuration.TotalMinutes:0.##} minutes.",
@@ -636,6 +662,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                             db,
                             job.Id,
                             currentLease,
+                            claimId,
                             batch,
                             JobStatus.WaitingForApiKey,
                             "API key is missing or invalid. Please provide a valid API key to resume.",
@@ -657,6 +684,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                             job.Id,
                             currentLease,
                             failLease,
+                            claimId,
                             ex.PromptTokens,
                             ex.CompletionTokens,
                             ex.TotalTokens,
@@ -691,6 +719,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                             job.Id,
                             currentLease,
                             failLease,
+                            claimId,
                             0,
                             0,
                             0,
@@ -722,7 +751,7 @@ public sealed class TranslationQueueWorker : BackgroundService
 
                     var errorMsg = finalUncompletedCount == 0 ? null : $"{finalUncompletedCount} segment(s) failed translation.";
                     var (finalDurationDelta, _) = CaptureDurationDelta();
-                    var finalized = await TryFinalizeJobAsync(db, job.Id, currentLease, totalCount, finalUncompletedCount, errorMsg, ct, finalDurationDelta);
+                    var finalized = await TryFinalizeJobAsync(db, job.Id, currentLease, claimId, totalCount, finalUncompletedCount, errorMsg, ct, finalDurationDelta);
                     if (finalized)
                     {
                         apiKeyVault.RemoveJobKey(job.Id);
@@ -735,7 +764,7 @@ public sealed class TranslationQueueWorker : BackgroundService
             {
                 _logger.LogInformation("Job {JobId} in-flight execution cancelled.", job.Id);
                 var (cancelDelta, _) = CaptureDurationDelta();
-                await HandleCancellationCleanupAsync(db, job.Id, currentLease, currentBatch, apiKeyVault, cancelDelta);
+                await HandleCancellationCleanupAsync(db, job.Id, currentLease, claimId, currentBatch, apiKeyVault, cancelDelta);
                 return true;
             }
         }
@@ -770,7 +799,21 @@ public sealed class TranslationQueueWorker : BackgroundService
         }
     }
 
-    private sealed record JobLeaseState(JobStatus Status, DateTime UpdatedAt);
+    private static async Task RunWithInMemoryJobLockAsync(Guid jobId, CancellationToken ct, Func<Task> action)
+    {
+        var gate = _inMemoryFenceGates.GetOrAdd(jobId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            await action();
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private sealed record JobLeaseState(JobStatus Status, DateTime UpdatedAt, Guid? ActiveClaimId);
 
     private async Task<JobLeaseState?> ReadLatestJobStateAsync(BasiDbContext db, Guid jobId, CancellationToken ct)
     {
@@ -779,17 +822,20 @@ public sealed class TranslationQueueWorker : BackgroundService
             return await db.TranslationJobs
                 .AsNoTracking()
                 .Where(j => j.Id == jobId)
-                .Select(j => new JobLeaseState(j.Status, j.UpdatedAt))
+                .Select(j => new JobLeaseState(j.Status, j.UpdatedAt, j.ActiveClaimId))
                 .FirstOrDefaultAsync(ct);
         }
 
-        using var fenceScope = _scopeFactory.CreateScope();
-        var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
-        return await fenceDb.TranslationJobs
-            .AsNoTracking()
-            .Where(j => j.Id == jobId)
-            .Select(j => new JobLeaseState(j.Status, j.UpdatedAt))
-            .FirstOrDefaultAsync(ct);
+        return await RunWithInMemoryJobLockAsync(jobId, ct, async () =>
+        {
+            using var fenceScope = _scopeFactory.CreateScope();
+            var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            return await fenceDb.TranslationJobs
+                .AsNoTracking()
+                .Where(j => j.Id == jobId)
+                .Select(j => new JobLeaseState(j.Status, j.UpdatedAt, j.ActiveClaimId))
+                .FirstOrDefaultAsync(ct);
+        });
     }
 
     private async Task<bool> TryClaimJobAsync(
@@ -797,6 +843,7 @@ public sealed class TranslationQueueWorker : BackgroundService
         Guid jobId,
         DateTime staleThreshold,
         DateTime claimLease,
+        Guid claimId,
         CancellationToken ct)
     {
         if (db.Database.IsRelational())
@@ -805,29 +852,35 @@ public sealed class TranslationQueueWorker : BackgroundService
                 .Where(j => j.Id == jobId && (j.Status == JobStatus.Queued || (j.Status == JobStatus.Processing && j.UpdatedAt < staleThreshold)))
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(j => j.Status, JobStatus.Processing)
-                    .SetProperty(j => j.UpdatedAt, claimLease), ct);
+                    .SetProperty(j => j.UpdatedAt, claimLease)
+                    .SetProperty(j => j.ActiveClaimId, claimId), ct);
 
             return rowsClaimed > 0;
         }
 
-        using var fenceScope = _scopeFactory.CreateScope();
-        var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
-        var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
-        if (entity == null) return false;
-        if (entity.Status != JobStatus.Queued && !(entity.Status == JobStatus.Processing && entity.UpdatedAt < staleThreshold))
+        return await RunWithInMemoryJobLockAsync(jobId, ct, async () =>
         {
-            return false;
-        }
-        entity.Status = JobStatus.Processing;
-        entity.UpdatedAt = claimLease;
-        await fenceDb.SaveChangesAsync(ct);
-        return true;
+            using var fenceScope = _scopeFactory.CreateScope();
+            var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
+            if (entity == null) return false;
+            if (entity.Status != JobStatus.Queued && !(entity.Status == JobStatus.Processing && entity.UpdatedAt < staleThreshold))
+            {
+                return false;
+            }
+            entity.Status = JobStatus.Processing;
+            entity.UpdatedAt = claimLease;
+            entity.ActiveClaimId = claimId;
+            await fenceDb.SaveChangesAsync(ct);
+            return true;
+        });
     }
 
     private async Task<bool> TryFencedPauseWaitingForKeyAsync(
         BasiDbContext db,
         Guid jobId,
         DateTime currentLease,
+        Guid claimId,
         string errorMessage,
         CancellationToken ct,
         long? durationDeltaMs = null)
@@ -838,34 +891,40 @@ public sealed class TranslationQueueWorker : BackgroundService
             var applyDuration = durationDeltaMs.HasValue;
             var deltaVal = durationDeltaMs ?? 0L;
             var rows = await db.TranslationJobs
-                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
+                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease && j.ActiveClaimId == claimId)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(j => j.Status, JobStatus.WaitingForApiKey)
                     .SetProperty(j => j.ErrorMessage, errorMessage)
+                    .SetProperty(j => j.ActiveClaimId, (Guid?)null)
                     .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
                     .SetProperty(j => j.UpdatedAt, nextLease), ct);
             return rows > 0;
         }
 
-        using var fenceScope = _scopeFactory.CreateScope();
-        var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
-        var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
-        if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease) return false;
-        entity.Status = JobStatus.WaitingForApiKey;
-        entity.ErrorMessage = errorMessage;
-        if (durationDeltaMs.HasValue)
+        return await RunWithInMemoryJobLockAsync(jobId, ct, async () =>
         {
-            entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
-        }
-        entity.UpdatedAt = nextLease;
-        await fenceDb.SaveChangesAsync(ct);
-        return true;
+            using var fenceScope = _scopeFactory.CreateScope();
+            var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
+            if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease || entity.ActiveClaimId != claimId) return false;
+            entity.Status = JobStatus.WaitingForApiKey;
+            entity.ErrorMessage = errorMessage;
+            entity.ActiveClaimId = null;
+            if (durationDeltaMs.HasValue)
+            {
+                entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
+            }
+            entity.UpdatedAt = nextLease;
+            await fenceDb.SaveChangesAsync(ct);
+            return true;
+        });
     }
 
     private async Task<bool> TryFencedFailJobAsync(
         BasiDbContext db,
         Guid jobId,
         DateTime currentLease,
+        Guid claimId,
         string errorMessage,
         IApiKeyVault apiKeyVault,
         CancellationToken ct,
@@ -877,30 +936,35 @@ public sealed class TranslationQueueWorker : BackgroundService
             var applyDuration = durationDeltaMs.HasValue;
             var deltaVal = durationDeltaMs ?? 0L;
             var rows = await db.TranslationJobs
-                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
+                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease && j.ActiveClaimId == claimId)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(j => j.Status, JobStatus.Failed)
                     .SetProperty(j => j.ErrorMessage, errorMessage)
+                    .SetProperty(j => j.ActiveClaimId, (Guid?)null)
                     .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
                     .SetProperty(j => j.UpdatedAt, nextLease), ct);
             if (rows > 0) apiKeyVault.RemoveJobKey(jobId);
             return rows > 0;
         }
 
-        using var fenceScope = _scopeFactory.CreateScope();
-        var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
-        var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
-        if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease) return false;
-        entity.Status = JobStatus.Failed;
-        entity.ErrorMessage = errorMessage;
-        if (durationDeltaMs.HasValue)
+        return await RunWithInMemoryJobLockAsync(jobId, ct, async () =>
         {
-            entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
-        }
-        entity.UpdatedAt = nextLease;
-        await fenceDb.SaveChangesAsync(ct);
-        apiKeyVault.RemoveJobKey(jobId);
-        return true;
+            using var fenceScope = _scopeFactory.CreateScope();
+            var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
+            if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease || entity.ActiveClaimId != claimId) return false;
+            entity.Status = JobStatus.Failed;
+            entity.ErrorMessage = errorMessage;
+            entity.ActiveClaimId = null;
+            if (durationDeltaMs.HasValue)
+            {
+                entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
+            }
+            entity.UpdatedAt = nextLease;
+            await fenceDb.SaveChangesAsync(ct);
+            apiKeyVault.RemoveJobKey(jobId);
+            return true;
+        });
     }
 
     private async Task<bool> TryFencedSaveOversizedSegmentFailureAsync(
@@ -908,6 +972,7 @@ public sealed class TranslationQueueWorker : BackgroundService
         Guid jobId,
         DateTime currentLease,
         DateTime nextLease,
+        Guid claimId,
         TranslatedSegment failedSeg,
         CancellationToken ct)
     {
@@ -915,7 +980,7 @@ public sealed class TranslationQueueWorker : BackgroundService
         {
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             var rows = await db.TranslationJobs
-                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
+                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease && j.ActiveClaimId == claimId)
                 .ExecuteUpdateAsync(s => s.SetProperty(j => j.UpdatedAt, nextLease), ct);
 
             if (rows == 0)
@@ -930,18 +995,21 @@ public sealed class TranslationQueueWorker : BackgroundService
             return true;
         }
 
-        using var fenceScope = _scopeFactory.CreateScope();
-        var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
-        var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
-        if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease)
+        return await RunWithInMemoryJobLockAsync(jobId, ct, async () =>
         {
-            DiscardSegmentChanges(db, new[] { failedSeg });
-            return false;
-        }
-        entity.UpdatedAt = nextLease;
-        await fenceDb.SaveChangesAsync(ct);
-        await db.SaveChangesAsync(ct);
-        return true;
+            using var fenceScope = _scopeFactory.CreateScope();
+            var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
+            if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease || entity.ActiveClaimId != claimId)
+            {
+                DiscardSegmentChanges(db, new[] { failedSeg });
+                return false;
+            }
+            entity.UpdatedAt = nextLease;
+            await fenceDb.SaveChangesAsync(ct);
+            await db.SaveChangesAsync(ct);
+            return true;
+        });
     }
 
     private async Task<bool> TryMarkBatchTranslatingAndIncrementRequestAsync(
@@ -949,6 +1017,7 @@ public sealed class TranslationQueueWorker : BackgroundService
         Guid jobId,
         DateTime currentLease,
         DateTime nextLease,
+        Guid claimId,
         IReadOnlyList<TranslatedSegment> batch,
         CancellationToken ct)
     {
@@ -956,7 +1025,7 @@ public sealed class TranslationQueueWorker : BackgroundService
         {
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             var rows = await db.TranslationJobs
-                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
+                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease && j.ActiveClaimId == claimId)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(j => j.UpdatedAt, nextLease)
                     .SetProperty(j => j.RequestCount, j => j.RequestCount + 1), ct);
@@ -977,21 +1046,24 @@ public sealed class TranslationQueueWorker : BackgroundService
             return true;
         }
 
-        using var fenceScope = _scopeFactory.CreateScope();
-        var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
-        var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
-        if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease) return false;
-        entity.UpdatedAt = nextLease;
-        entity.RequestCount++;
-        await fenceDb.SaveChangesAsync(ct);
-
-        foreach (var seg in batch)
+        return await RunWithInMemoryJobLockAsync(jobId, ct, async () =>
         {
-            seg.Status = SegmentStatus.Translating;
-            seg.UpdatedAt = nextLease;
-        }
-        await db.SaveChangesAsync(ct);
-        return true;
+            using var fenceScope = _scopeFactory.CreateScope();
+            var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
+            if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease || entity.ActiveClaimId != claimId) return false;
+            entity.UpdatedAt = nextLease;
+            entity.RequestCount++;
+            await fenceDb.SaveChangesAsync(ct);
+
+            foreach (var seg in batch)
+            {
+                seg.Status = SegmentStatus.Translating;
+                seg.UpdatedAt = nextLease;
+            }
+            await db.SaveChangesAsync(ct);
+            return true;
+        });
     }
 
     private async Task<bool> TryCommitBatchWithUsageAsync(
@@ -999,6 +1071,7 @@ public sealed class TranslationQueueWorker : BackgroundService
         Guid jobId,
         DateTime currentLease,
         DateTime nextLease,
+        Guid claimId,
         int promptDelta,
         int completionDelta,
         int totalDelta,
@@ -1016,7 +1089,7 @@ public sealed class TranslationQueueWorker : BackgroundService
             var deltaVal = durationDeltaMs ?? 0L;
             var applyPrompt = !string.IsNullOrWhiteSpace(promptVersionOverride);
             var rows = await db.TranslationJobs
-                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
+                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease && j.ActiveClaimId == claimId)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(j => j.UpdatedAt, nextLease)
                     .SetProperty(j => j.PromptTokens, j => j.PromptTokens + promptDelta)
@@ -1047,37 +1120,40 @@ public sealed class TranslationQueueWorker : BackgroundService
             return true;
         }
 
-        using var fenceScope = _scopeFactory.CreateScope();
-        var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
-        var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
-        if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease)
+        return await RunWithInMemoryJobLockAsync(jobId, ct, async () =>
         {
-            DiscardSegmentChanges(db, batch);
-            return false;
-        }
+            using var fenceScope = _scopeFactory.CreateScope();
+            var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
+            if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease || entity.ActiveClaimId != claimId)
+            {
+                DiscardSegmentChanges(db, batch);
+                return false;
+            }
 
-        applySegments(batch, nextLease);
-        await db.SaveChangesAsync(ct);
+            applySegments(batch, nextLease);
+            await db.SaveChangesAsync(ct);
 
-        var completed = await fenceDb.TranslatedSegments
-            .CountAsync(ts => ts.JobId == jobId && ts.Status == SegmentStatus.Completed, ct);
+            var completed = await fenceDb.TranslatedSegments
+                .CountAsync(ts => ts.JobId == jobId && ts.Status == SegmentStatus.Completed, ct);
 
-        entity.PromptTokens += promptDelta;
-        entity.CompletionTokens += completionDelta;
-        entity.TotalTokens += totalDelta;
-        if (durationDeltaMs.HasValue)
-        {
-            entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
-        }
-        if (!string.IsNullOrWhiteSpace(promptVersionOverride))
-        {
-            entity.PromptVersion = promptVersionOverride;
-        }
-        if (!string.IsNullOrWhiteSpace(actualModel)) entity.ActualModel = actualModel;
-        entity.CompletedSegments = completed;
-        entity.UpdatedAt = nextLease;
-        await fenceDb.SaveChangesAsync(ct);
-        return true;
+            entity.PromptTokens += promptDelta;
+            entity.CompletionTokens += completionDelta;
+            entity.TotalTokens += totalDelta;
+            if (durationDeltaMs.HasValue)
+            {
+                entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
+            }
+            if (!string.IsNullOrWhiteSpace(promptVersionOverride))
+            {
+                entity.PromptVersion = promptVersionOverride;
+            }
+            if (!string.IsNullOrWhiteSpace(actualModel)) entity.ActualModel = actualModel;
+            entity.CompletedSegments = completed;
+            entity.UpdatedAt = nextLease;
+            await fenceDb.SaveChangesAsync(ct);
+            return true;
+        });
     }
 
     private static void ApplyFailureToBatchSegments(
@@ -1097,6 +1173,7 @@ public sealed class TranslationQueueWorker : BackgroundService
         BasiDbContext db,
         Guid jobId,
         DateTime currentLease,
+        Guid claimId,
         IReadOnlyList<TranslatedSegment> batch,
         JobStatus targetStatus,
         string errorMessage,
@@ -1110,10 +1187,11 @@ public sealed class TranslationQueueWorker : BackgroundService
             var applyDuration = durationDeltaMs.HasValue;
             var deltaVal = durationDeltaMs ?? 0L;
             var rows = await db.TranslationJobs
-                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
+                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease && j.ActiveClaimId == claimId)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(j => j.Status, targetStatus)
                     .SetProperty(j => j.ErrorMessage, errorMessage)
+                    .SetProperty(j => j.ActiveClaimId, (Guid?)null)
                     .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
                     .SetProperty(j => j.UpdatedAt, nextLease), ct);
 
@@ -1137,40 +1215,45 @@ public sealed class TranslationQueueWorker : BackgroundService
             return true;
         }
 
-        using var fenceScope = _scopeFactory.CreateScope();
-        var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
-        var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
-        if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease)
+        return await RunWithInMemoryJobLockAsync(jobId, ct, async () =>
         {
-            DiscardSegmentChanges(db, batch);
-            return false;
-        }
-
-        entity.Status = targetStatus;
-        entity.ErrorMessage = errorMessage;
-        if (durationDeltaMs.HasValue)
-        {
-            entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
-        }
-        entity.UpdatedAt = nextLease;
-        await fenceDb.SaveChangesAsync(ct);
-
-        foreach (var seg in batch)
-        {
-            if (seg.Status == SegmentStatus.Translating)
+            using var fenceScope = _scopeFactory.CreateScope();
+            var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
+            if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease || entity.ActiveClaimId != claimId)
             {
-                seg.Status = SegmentStatus.Pending;
-                seg.UpdatedAt = nextLease;
+                DiscardSegmentChanges(db, batch);
+                return false;
             }
-        }
-        await db.SaveChangesAsync(ct);
-        return true;
+
+            entity.Status = targetStatus;
+            entity.ErrorMessage = errorMessage;
+            entity.ActiveClaimId = null;
+            if (durationDeltaMs.HasValue)
+            {
+                entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
+            }
+            entity.UpdatedAt = nextLease;
+            await fenceDb.SaveChangesAsync(ct);
+
+            foreach (var seg in batch)
+            {
+                if (seg.Status == SegmentStatus.Translating)
+                {
+                    seg.Status = SegmentStatus.Pending;
+                    seg.UpdatedAt = nextLease;
+                }
+            }
+            await db.SaveChangesAsync(ct);
+            return true;
+        });
     }
 
     private async Task<bool> TryFinalizeJobAsync(
         BasiDbContext db,
         Guid jobId,
         DateTime currentLease,
+        Guid claimId,
         int totalSegments,
         int finalUncompletedCount,
         string? errorMessage,
@@ -1186,51 +1269,58 @@ public sealed class TranslationQueueWorker : BackgroundService
             var deltaVal = durationDeltaMs ?? 0L;
             var rows = finalUncompletedCount == 0
                 ? await db.TranslationJobs
-                    .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
+                    .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease && j.ActiveClaimId == claimId)
                     .ExecuteUpdateAsync(s => s
                         .SetProperty(j => j.Status, JobStatus.Completed)
                         .SetProperty(j => j.CompletedSegments, totalSegments)
                         .SetProperty(j => j.ErrorMessage, (string?)null)
+                        .SetProperty(j => j.ActiveClaimId, (Guid?)null)
                         .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
                         .SetProperty(j => j.UpdatedAt, nextLease), ct)
                 : await db.TranslationJobs
-                    .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
+                    .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease && j.ActiveClaimId == claimId)
                     .ExecuteUpdateAsync(s => s
                         .SetProperty(j => j.Status, JobStatus.Failed)
                         .SetProperty(j => j.ErrorMessage, errorMessage)
+                        .SetProperty(j => j.ActiveClaimId, (Guid?)null)
                         .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
                         .SetProperty(j => j.UpdatedAt, nextLease), ct);
 
             return rows > 0;
         }
 
-        using var fenceScope = _scopeFactory.CreateScope();
-        var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
-        var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
-        if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease) return false;
-        entity.Status = targetStatus;
-        if (finalUncompletedCount == 0)
+        return await RunWithInMemoryJobLockAsync(jobId, ct, async () =>
         {
-            entity.CompletedSegments = totalSegments;
-            entity.ErrorMessage = null;
-        }
-        else
-        {
-            entity.ErrorMessage = errorMessage;
-        }
-        if (durationDeltaMs.HasValue)
-        {
-            entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
-        }
-        entity.UpdatedAt = nextLease;
-        await fenceDb.SaveChangesAsync(ct);
-        return true;
+            using var fenceScope = _scopeFactory.CreateScope();
+            var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
+            if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease || entity.ActiveClaimId != claimId) return false;
+            entity.Status = targetStatus;
+            entity.ActiveClaimId = null;
+            if (finalUncompletedCount == 0)
+            {
+                entity.CompletedSegments = totalSegments;
+                entity.ErrorMessage = null;
+            }
+            else
+            {
+                entity.ErrorMessage = errorMessage;
+            }
+            if (durationDeltaMs.HasValue)
+            {
+                entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
+            }
+            entity.UpdatedAt = nextLease;
+            await fenceDb.SaveChangesAsync(ct);
+            return true;
+        });
     }
 
     private async Task HandleCancellationCleanupAsync(
         BasiDbContext db,
         Guid jobId,
         DateTime currentLease,
+        Guid claimId,
         IReadOnlyList<TranslatedSegment>? activeBatch,
         IApiKeyVault apiKeyVault,
         long? durationDeltaMs = null)
@@ -1242,144 +1332,73 @@ public sealed class TranslationQueueWorker : BackgroundService
             var applyDuration = durationDeltaMs.HasValue;
             var deltaVal = durationDeltaMs ?? 0L;
 
+            // Fence strictly by ActiveClaimId (and currentLease while Processing) so stale workers
+            // that lost their lease cannot touch segments or duration even after API flips Status to Cancelled.
             var rows = await db.TranslationJobs
-                .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
+                .Where(j => j.Id == jobId
+                    && j.ActiveClaimId == claimId
+                    && (j.Status == JobStatus.Cancelled || (j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)))
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(j => j.Status, JobStatus.Cancelled)
+                    .SetProperty(j => j.ActiveClaimId, (Guid?)null)
                     .SetProperty(j => j.ProcessingDurationMs, j => applyDuration ? (j.ProcessingDurationMs ?? 0L) + deltaVal : j.ProcessingDurationMs)
                     .SetProperty(j => j.UpdatedAt, nextLease), CancellationToken.None);
 
-            if (rows > 0)
+            if (rows == 0)
             {
-                if (activeBatch != null)
-                {
-                    foreach (var seg in activeBatch)
-                    {
-                        if (seg.Status == SegmentStatus.Translating)
-                        {
-                            seg.Status = SegmentStatus.Pending;
-                            seg.UpdatedAt = nextLease;
-                        }
-                    }
-                    await db.SaveChangesAsync(CancellationToken.None);
-                }
-
-                await tx.CommitAsync(CancellationToken.None);
-                apiKeyVault.RemoveJobKey(jobId);
+                await tx.RollbackAsync(CancellationToken.None);
+                if (activeBatch != null) DiscardSegmentChanges(db, activeBatch);
                 return;
             }
 
-            // If /cancel API recorded Cancelled in DB while this worker's in-flight batch was translating,
-            // revert those Translating segments once under transaction and record the active duration delta.
-            var currentStatus = await db.TranslationJobs
-                .AsNoTracking()
-                .Where(j => j.Id == jobId)
-                .Select(j => (JobStatus?)j.Status)
-                .FirstOrDefaultAsync(CancellationToken.None);
+            await db.TranslatedSegments
+                .Where(ts => ts.JobId == jobId && ts.Status == SegmentStatus.Translating)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(ts => ts.Status, SegmentStatus.Pending)
+                    .SetProperty(ts => ts.UpdatedAt, nextLease), CancellationToken.None);
 
-            if (currentStatus == JobStatus.Cancelled && activeBatch != null && activeBatch.Count > 0)
-            {
-                var translatingIds = activeBatch
-                    .Where(s => s.Status == SegmentStatus.Translating)
-                    .Select(s => s.Id)
-                    .ToList();
-
-                if (translatingIds.Count > 0)
-                {
-                    var revertedSegs = await db.TranslatedSegments
-                        .Where(ts => ts.JobId == jobId && translatingIds.Contains(ts.Id) && ts.Status == SegmentStatus.Translating)
-                        .ExecuteUpdateAsync(s => s
-                            .SetProperty(ts => ts.Status, SegmentStatus.Pending)
-                            .SetProperty(ts => ts.UpdatedAt, nextLease), CancellationToken.None);
-
-                    if (revertedSegs > 0)
-                    {
-                        if (applyDuration)
-                        {
-                            await db.TranslationJobs
-                                .Where(j => j.Id == jobId && j.Status == JobStatus.Cancelled)
-                                .ExecuteUpdateAsync(s => s
-                                    .SetProperty(j => j.ProcessingDurationMs, j => (j.ProcessingDurationMs ?? 0L) + deltaVal)
-                                    .SetProperty(j => j.UpdatedAt, nextLease), CancellationToken.None);
-                        }
-
-                        DiscardSegmentChanges(db, activeBatch);
-                        await tx.CommitAsync(CancellationToken.None);
-                        apiKeyVault.RemoveJobKey(jobId);
-                        return;
-                    }
-                }
-            }
-
-            await tx.RollbackAsync(CancellationToken.None);
             if (activeBatch != null) DiscardSegmentChanges(db, activeBatch);
+            await tx.CommitAsync(CancellationToken.None);
+            apiKeyVault.RemoveJobKey(jobId);
             return;
         }
 
-        using var fenceScope = _scopeFactory.CreateScope();
-        var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
-        var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, CancellationToken.None);
-        if (entity != null && entity.Status == JobStatus.Processing && entity.UpdatedAt == currentLease)
+        await RunWithInMemoryJobLockAsync(jobId, CancellationToken.None, async () =>
         {
-            entity.Status = JobStatus.Cancelled;
+            using var fenceScope = _scopeFactory.CreateScope();
+            var fenceDb = fenceScope.ServiceProvider.GetRequiredService<BasiDbContext>();
+            var entity = await fenceDb.TranslationJobs.FirstOrDefaultAsync(j => j.Id == jobId, CancellationToken.None);
+            var canCleanup = entity != null
+                && entity.ActiveClaimId == claimId
+                && (entity.Status == JobStatus.Cancelled || (entity.Status == JobStatus.Processing && entity.UpdatedAt == currentLease));
+
+            if (!canCleanup)
+            {
+                if (activeBatch != null) DiscardSegmentChanges(db, activeBatch);
+                return;
+            }
+
+            entity!.Status = JobStatus.Cancelled;
+            entity.ActiveClaimId = null;
             if (durationDeltaMs.HasValue)
             {
                 entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
             }
             entity.UpdatedAt = nextLease;
+
+            var dbTranslating = await fenceDb.TranslatedSegments
+                .Where(ts => ts.JobId == jobId && ts.Status == SegmentStatus.Translating)
+                .ToListAsync(CancellationToken.None);
+            foreach (var seg in dbTranslating)
+            {
+                seg.Status = SegmentStatus.Pending;
+                seg.UpdatedAt = nextLease;
+            }
+
             await fenceDb.SaveChangesAsync(CancellationToken.None);
-
-            if (activeBatch != null)
-            {
-                foreach (var seg in activeBatch)
-                {
-                    if (seg.Status == SegmentStatus.Translating)
-                    {
-                        seg.Status = SegmentStatus.Pending;
-                        seg.UpdatedAt = nextLease;
-                    }
-                }
-                await db.SaveChangesAsync(CancellationToken.None);
-            }
+            if (activeBatch != null) DiscardSegmentChanges(db, activeBatch);
             apiKeyVault.RemoveJobKey(jobId);
-        }
-        else if (entity != null && entity.Status == JobStatus.Cancelled && activeBatch != null && activeBatch.Count > 0)
-        {
-            var translatingIds = activeBatch
-                .Where(s => s.Status == SegmentStatus.Translating)
-                .Select(s => s.Id)
-                .ToList();
-
-            var translatingSegs = translatingIds.Count == 0
-                ? new List<TranslatedSegment>()
-                : await fenceDb.TranslatedSegments
-                    .Where(ts => ts.JobId == jobId && translatingIds.Contains(ts.Id) && ts.Status == SegmentStatus.Translating)
-                    .ToListAsync(CancellationToken.None);
-
-            if (translatingSegs.Count > 0)
-            {
-                foreach (var seg in translatingSegs)
-                {
-                    seg.Status = SegmentStatus.Pending;
-                    seg.UpdatedAt = nextLease;
-                }
-                if (durationDeltaMs.HasValue)
-                {
-                    entity.ProcessingDurationMs = (entity.ProcessingDurationMs ?? 0L) + durationDeltaMs.Value;
-                }
-                entity.UpdatedAt = nextLease;
-                await fenceDb.SaveChangesAsync(CancellationToken.None);
-                DiscardSegmentChanges(db, activeBatch);
-                apiKeyVault.RemoveJobKey(jobId);
-                return;
-            }
-
-            DiscardSegmentChanges(db, activeBatch);
-        }
-        else if (activeBatch != null)
-        {
-            DiscardSegmentChanges(db, activeBatch);
-        }
+        });
     }
 
     private static void ApplySuccessToBatchSegments(

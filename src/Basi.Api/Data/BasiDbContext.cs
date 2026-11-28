@@ -77,6 +77,7 @@ public class BasiDbContext : IdentityDbContext<ApplicationUser, IdentityRole<Gui
             b.Property(j => j.CompletionTokens).HasDefaultValue(0);
             b.Property(j => j.TotalTokens).HasDefaultValue(0);
             b.Property(j => j.ProcessingDurationMs).HasDefaultValue((long?)null).IsRequired(false);
+            b.Property(j => j.ActiveClaimId).IsRequired(false);
             b.Property(j => j.CreatedAt).HasDefaultValueSql("now()");
             b.Property(j => j.UpdatedAt).HasDefaultValueSql("now()");
             b.HasIndex(j => j.OwnerId);
