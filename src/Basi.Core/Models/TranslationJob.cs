@@ -25,6 +25,15 @@ public sealed class TranslationJob
     /// <summary>Number of AI provider batch requests executed for this job.</summary>
     public int RequestCount { get; set; }
 
+    /// <summary>Execution mode: ContextAware (BASI Story Memory) or Direct (baseline without memory/context).</summary>
+    public TranslationMode Mode { get; set; } = TranslationMode.ContextAware;
+
+    /// <summary>Prompt template version identifier recorded for reproducible comparison.</summary>
+    public string PromptVersion { get; set; } = "basi-ctx-v1";
+
+    /// <summary>Cumulative active AI translation processing duration in milliseconds.</summary>
+    public long ProcessingDurationMs { get; set; }
+
     /// <summary>Current lifecycle status.</summary>
     public JobStatus Status { get; set; } = JobStatus.Created;
 

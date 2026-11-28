@@ -40,7 +40,8 @@ public interface ITranslationEngine
         int? maxOutputTokens = null,
         IReadOnlyList<GlossaryContextItem>? glossaryTerms = null,
         IReadOnlyList<SceneFactContextItem>? sceneFacts = null,
-        IReadOnlyList<SpeechObservationContextItem>? speechObservations = null);
+        IReadOnlyList<SpeechObservationContextItem>? speechObservations = null,
+        IReadOnlyList<FollowingContextItem>? followingContext = null);
 }
 
 public sealed class TranslationEngine : ITranslationEngine
@@ -63,7 +64,8 @@ public sealed class TranslationEngine : ITranslationEngine
         int? maxOutputTokens = null,
         IReadOnlyList<GlossaryContextItem>? glossaryTerms = null,
         IReadOnlyList<SceneFactContextItem>? sceneFacts = null,
-        IReadOnlyList<SpeechObservationContextItem>? speechObservations = null)
+        IReadOnlyList<SpeechObservationContextItem>? speechObservations = null,
+        IReadOnlyList<FollowingContextItem>? followingContext = null)
     {
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentNullException.ThrowIfNull(batch);
@@ -77,7 +79,15 @@ public sealed class TranslationEngine : ITranslationEngine
                 model);
         }
 
-        var prompt = _promptBuilder.BuildPrompt(sourceLanguage, targetLanguage, batch, context, glossaryTerms, sceneFacts, speechObservations);
+        var prompt = _promptBuilder.BuildPrompt(
+            sourceLanguage,
+            targetLanguage,
+            batch,
+            context,
+            glossaryTerms,
+            sceneFacts,
+            speechObservations,
+            followingContext);
 
         var request = new AiRequest(
             Model: model,

@@ -175,61 +175,36 @@ public static partial class StoryEntityNormalizer
         return normSeg.Contains(normQuote, StringComparison.Ordinal);
     }
 
-    public static bool TryParseCategory(string? raw, out StoryEntityCategory category)
+    public static bool TryParseCategory(string? raw, out StoryEntityCategory category) =>
+        TryParseNonNumericEnum(raw, StoryEntityCategory.Other, out category);
+
+    public static bool TryParseFactStatus(string? raw, out FactStatus status) =>
+        TryParseNonNumericEnum(raw, FactStatus.Provisional, out status);
+
+    public static bool TryParseSceneFactType(string? raw, out SceneFactType factType) =>
+        TryParseNonNumericEnum(raw, SceneFactType.Other, out factType);
+
+    public static bool TryParseTranslationMode(string? raw, out TranslationMode mode) =>
+        TryParseNonNumericEnum(raw, TranslationMode.ContextAware, out mode);
+
+    private static bool TryParseNonNumericEnum<TEnum>(string? raw, TEnum defaultValue, out TEnum parsed)
+        where TEnum : struct, Enum
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
-            category = StoryEntityCategory.Other;
+            parsed = defaultValue;
             return true;
         }
 
         var trimmed = raw.Trim();
         if (int.TryParse(trimmed, out _))
         {
-            category = default;
+            parsed = default;
             return false;
         }
 
-        return Enum.TryParse(trimmed, ignoreCase: true, out category)
-            && Enum.IsDefined(category);
-    }
-
-    public static bool TryParseFactStatus(string? raw, out FactStatus status)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            status = FactStatus.Provisional;
-            return true;
-        }
-
-        var trimmed = raw.Trim();
-        if (int.TryParse(trimmed, out _))
-        {
-            status = default;
-            return false;
-        }
-
-        return Enum.TryParse(trimmed, ignoreCase: true, out status)
-            && Enum.IsDefined(status);
-    }
-
-    public static bool TryParseSceneFactType(string? raw, out SceneFactType factType)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            factType = SceneFactType.Other;
-            return true;
-        }
-
-        var trimmed = raw.Trim();
-        if (int.TryParse(trimmed, out _))
-        {
-            factType = default;
-            return false;
-        }
-
-        return Enum.TryParse(trimmed, ignoreCase: true, out factType)
-            && Enum.IsDefined(factType);
+        return Enum.TryParse(trimmed, ignoreCase: true, out parsed)
+            && Enum.IsDefined(parsed);
     }
 
     /// <summary>

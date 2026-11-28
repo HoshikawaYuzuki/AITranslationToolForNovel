@@ -7,6 +7,7 @@ using Basi.Module.Identity.Services;
 using Basi.Module.Translation;
 using Basi.Module.Translation.Services;
 using Basi.Module.StoryMemory;
+using Basi.Module.StoryMemory.Services;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -705,6 +706,16 @@ app.MapPost("/api/translations", async (
     if (novel.Segments.Count == 0)
         return Results.BadRequest(new { error = "Novel has no segments to translate." });
 
+    TranslationMode translationMode;
+    if (string.IsNullOrWhiteSpace(req.Mode))
+    {
+        translationMode = TranslationMode.ContextAware;
+    }
+    else if (!StoryEntityNormalizer.TryParseTranslationMode(req.Mode, out translationMode))
+    {
+        return Results.BadRequest(new { error = "Invalid Mode. Expected 'ContextAware' or 'Direct'." });
+    }
+
     var job = new TranslationJob
     {
         Id = Guid.NewGuid(),
@@ -713,6 +724,9 @@ app.MapPost("/api/translations", async (
         TargetLanguage = targetLang,
         Provider = normProvider,
         Model = model,
+        Mode = translationMode,
+        PromptVersion = TranslationContextBuilder.GetPromptVersion(translationMode),
+        ProcessingDurationMs = 0,
         Status = JobStatus.Queued,
         TotalSegments = novel.Segments.Count,
         CompletedSegments = 0,
@@ -769,7 +783,10 @@ app.MapPost("/api/translations", async (
         provider = job.Provider,
         model = job.Model,
         actualModel = job.ActualModel,
+        mode = job.Mode.ToString(),
+        promptVersion = job.PromptVersion,
         requestCount = job.RequestCount,
+        processingDurationMs = job.ProcessingDurationMs,
         status = job.Status.ToString(),
         totalSegments = job.TotalSegments,
         completedSegments = job.CompletedSegments,
@@ -804,7 +821,10 @@ app.MapGet("/api/translations", async (
             provider = j.Provider,
             model = j.Model,
             actualModel = j.ActualModel,
+            mode = j.Mode.ToString(),
+            promptVersion = j.PromptVersion,
             requestCount = j.RequestCount,
+            processingDurationMs = j.ProcessingDurationMs,
             status = j.Status.ToString(),
             totalSegments = j.TotalSegments,
             completedSegments = j.CompletedSegments,
@@ -852,7 +872,10 @@ app.MapGet("/api/translations/{id:guid}", async (
         provider = job.Provider,
         model = job.Model,
         actualModel = job.ActualModel,
+        mode = job.Mode.ToString(),
+        promptVersion = job.PromptVersion,
         requestCount = job.RequestCount,
+        processingDurationMs = job.ProcessingDurationMs,
         status = job.Status.ToString(),
         totalSegments = job.TotalSegments,
         completedSegments = job.CompletedSegments,
@@ -1038,6 +1061,7 @@ app.MapGet("/api/health", async (BasiDbContext db, CancellationToken ct) =>
 });
 
 app.MapStoryMemoryEndpoints();
+app.MapTranslationComparisonEndpoints();
 
 app.Run();
 
@@ -1046,5 +1070,5 @@ public partial class Program { }
 
 public record TestSignInRequest(string GoogleId);
 public record SetApiKeyRequest(string Provider, string ApiKey);
-public record CreateTranslationRequest(Guid NovelId, string TargetLanguage, string Provider, string? Model, string? ApiKey = null);
+public record CreateTranslationRequest(Guid NovelId, string TargetLanguage, string Provider, string? Model, string? ApiKey = null, string? Mode = null);
 public record SetJobApiKeyRequest(string ApiKey);

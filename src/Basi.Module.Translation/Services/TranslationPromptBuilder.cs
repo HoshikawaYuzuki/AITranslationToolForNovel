@@ -5,7 +5,7 @@ using Basi.Core.Models;
 namespace Basi.Module.Translation.Services;
 
 public record SegmentItem(int Order, string SourceText);
-public record ContextSegmentItem(int Order, string SourceText, string TranslatedText);
+public record ContextSegmentItem(int Order, string SourceText, string TranslatedText, bool IsSourceOnlyContext = false);
 public record TranslationPrompt(string SystemPrompt, string UserPrompt);
 
 public interface ITranslationPromptBuilder
@@ -17,7 +17,8 @@ public interface ITranslationPromptBuilder
         IReadOnlyList<ContextSegmentItem>? contextHistory = null,
         IReadOnlyList<GlossaryContextItem>? glossaryTerms = null,
         IReadOnlyList<SceneFactContextItem>? sceneFacts = null,
-        IReadOnlyList<SpeechObservationContextItem>? speechObservations = null);
+        IReadOnlyList<SpeechObservationContextItem>? speechObservations = null,
+        IReadOnlyList<FollowingContextItem>? followingContext = null);
 
     IReadOnlyDictionary<int, string> ParseResponse(string content, IEnumerable<int> expectedOrders);
 }
@@ -31,7 +32,8 @@ public sealed partial class TranslationPromptBuilder : ITranslationPromptBuilder
         IReadOnlyList<ContextSegmentItem>? contextHistory = null,
         IReadOnlyList<GlossaryContextItem>? glossaryTerms = null,
         IReadOnlyList<SceneFactContextItem>? sceneFacts = null,
-        IReadOnlyList<SpeechObservationContextItem>? speechObservations = null)
+        IReadOnlyList<SpeechObservationContextItem>? speechObservations = null,
+        IReadOnlyList<FollowingContextItem>? followingContext = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceLanguage);
         ArgumentException.ThrowIfNullOrWhiteSpace(targetLanguage);
@@ -45,6 +47,7 @@ public sealed partial class TranslationPromptBuilder : ITranslationPromptBuilder
             $"- Preserve each character's unique voice, honorific nuances, and distinct speech mannerisms.\n" +
             $"- Maintain consistent terminology and character relationships throughout.\n" +
             $"- Retain exact segment boundaries without merging or omitting segments.\n" +
+            $"- Any segments under RECENT CONTEXT or FOLLOWING CONTEXT are read-only reference; translate and output [SEG:X] tags ONLY for segments listed under SEGMENTS TO TRANSLATE.\n" +
             $"- Output format: strictly output each translated segment starting with its exact identifier tag, e.g. [SEG:0] Translated paragraph...\n" +
             $"- Do NOT include any conversational filler, notes, greetings, or explanations outside the [SEG:X] blocks.";
 
@@ -158,15 +161,47 @@ public sealed partial class TranslationPromptBuilder : ITranslationPromptBuilder
         // Include preceding context window if available to maintain narrative continuity
         if (contextHistory != null && contextHistory.Count > 0)
         {
-            sb.AppendLine("--- RECENT CONTEXT (FOR CONTINUITY ONLY — DO NOT TRANSLATE AGAIN) ---");
+            var prevLines = new List<string>();
             foreach (var ctx in contextHistory)
             {
-                if (!string.IsNullOrWhiteSpace(ctx.TranslatedText))
+                if (!ctx.IsSourceOnlyContext && !string.IsNullOrWhiteSpace(ctx.TranslatedText))
                 {
-                    sb.AppendLine($"[SEG:{ctx.Order}] {ctx.TranslatedText.Trim()}");
+                    prevLines.Add($"[SEG:{ctx.Order}] {ctx.TranslatedText.Trim()}");
+                }
+                else if (ctx.IsSourceOnlyContext && !string.IsNullOrWhiteSpace(ctx.SourceText))
+                {
+                    prevLines.Add($"[CTX-PREV:{ctx.Order}] {ctx.SourceText.Trim()}");
                 }
             }
-            sb.AppendLine();
+
+            if (prevLines.Count > 0)
+            {
+                sb.AppendLine("--- RECENT CONTEXT (FOR CONTINUITY ONLY — DO NOT TRANSLATE AGAIN) ---");
+                foreach (var pLine in prevLines)
+                {
+                    sb.AppendLine(pLine);
+                }
+                sb.AppendLine();
+            }
+        }
+
+        // Include following lookahead context (source-only reference) when available
+        if (followingContext != null && followingContext.Count > 0)
+        {
+            var nextLines = followingContext
+                .Where(f => !string.IsNullOrWhiteSpace(f.SourceText))
+                .Select(f => $"[CTX-NEXT:{f.Order}] {f.SourceText.Trim()}")
+                .ToList();
+
+            if (nextLines.Count > 0)
+            {
+                sb.AppendLine("--- FOLLOWING CONTEXT (LOOKAHEAD READ-ONLY REFERENCE — DO NOT TRANSLATE) ---");
+                foreach (var nLine in nextLines)
+                {
+                    sb.AppendLine(nLine);
+                }
+                sb.AppendLine();
+            }
         }
 
         sb.AppendLine("--- SEGMENTS TO TRANSLATE ---");

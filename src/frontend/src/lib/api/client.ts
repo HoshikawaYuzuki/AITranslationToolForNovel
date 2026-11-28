@@ -44,6 +44,8 @@ export interface NovelSummary {
   uploadedAt: string;
 }
 
+export type TranslationMode = 'ContextAware' | 'Direct';
+
 export interface TranslationJobSummary {
   id: string;
   novelId: string;
@@ -51,7 +53,10 @@ export interface TranslationJobSummary {
   provider: string;
   model: string;
   actualModel?: string | null;
+  mode?: TranslationMode;
+  promptVersion?: string;
   requestCount?: number;
+  processingDurationMs?: number;
   status: 'Created' | 'Queued' | 'Processing' | 'WaitingForApiKey' | 'Completed' | 'Failed' | 'Cancelled';
   totalSegments: number;
   completedSegments: number;
@@ -366,13 +371,14 @@ export async function getNovels(): Promise<NovelSummary[]> {
   return res.json();
 }
 
-// Translation Endpoints (BASI-003)
+// Translation Endpoints (BASI-003 / BASI-005)
 export async function createTranslationJob(
   novelId: string,
   targetLanguage: string,
   provider: string,
   model?: string,
-  apiKey?: string
+  apiKey?: string,
+  mode: TranslationMode = 'ContextAware'
 ): Promise<TranslationJobSummary> {
   const { token, headerName } = await getAntiforgeryToken();
   const res = await fetch(`${API_BASE}/translations`, {
@@ -388,6 +394,7 @@ export async function createTranslationJob(
       provider,
       model,
       apiKey: apiKey || undefined,
+      mode,
     }),
   });
   if (!res.ok) {
@@ -562,6 +569,183 @@ export async function getJobConsistency(jobId: string): Promise<StoryConsistency
     credentials: 'include',
   });
   if (!res.ok) throw new Error(await readApiError(res, 'Failed to check consistency'));
+  return res.json();
+}
+
+// Context Preview, Direct vs Context-Aware Comparison & Export Endpoints (BASI-005)
+export interface ContextPreviewSegment {
+  segmentId: string;
+  order: number;
+  sourceText: string;
+  sourceLength: number;
+}
+
+export interface ContextPreviewPreceding {
+  order: number;
+  sourceText: string;
+  translatedText?: string | null;
+  isTranslated: boolean;
+}
+
+export interface ContextPreviewFollowing {
+  order: number;
+  sourceText: string;
+}
+
+export interface ContextPreviewResponse {
+  novelId: string;
+  targetLanguage: string;
+  mode: TranslationMode;
+  promptVersion: string;
+  jobId?: string | null;
+  targetSegments: ContextPreviewSegment[];
+  precedingContext: ContextPreviewPreceding[];
+  followingContext: ContextPreviewFollowing[];
+  glossaryTerms: Array<{
+    sourceTerm: string;
+    translatedTerm: string;
+    category: string;
+    aliases: string[];
+    description?: string | null;
+  }>;
+  sceneFacts: Array<{
+    factKey: string;
+    factType: string;
+    summary: string;
+    status: string;
+  }>;
+  speechObservations: Array<{
+    speakerName: string;
+    addresseeName?: string | null;
+    speechRegister: string;
+    pronounStyle?: string | null;
+    observation: string;
+    status: string;
+  }>;
+  estimatedInputTokens: number;
+  systemPrompt: string;
+  userPrompt: string;
+}
+
+export interface ComparisonJobMetrics extends TranslationJobSummary {
+  consistencyIssueCount: number;
+}
+
+export interface ComparisonPairResponse {
+  directJob: ComparisonJobMetrics;
+  contextAwareJob: ComparisonJobMetrics;
+}
+
+export interface ComparisonSegmentRow {
+  order: number;
+  sourceText: string;
+  directText?: string | null;
+  directStatus: string;
+  contextAwareText?: string | null;
+  contextAwareStatus: string;
+  isDifferent: boolean;
+  directIssueCount: number;
+  contextAwareIssueCount: number;
+}
+
+export interface TranslationComparisonReport {
+  novelId: string;
+  targetLanguage: string;
+  directJob: ComparisonJobMetrics;
+  contextAwareJob: ComparisonJobMetrics;
+  deltas: {
+    promptTokensDelta: number;
+    completionTokensDelta: number;
+    totalTokensDelta: number;
+    requestCountDelta: number;
+    processingDurationMsDelta: number;
+    consistencyIssueDelta: number;
+    differingSegmentCount: number;
+    comparableCompletedSegmentCount: number;
+  };
+  directConsistencyIssues: Array<{
+    segmentOrder: number;
+    entityId: string;
+    sourceTerm: string;
+    expectedTranslatedTerm: string;
+    category: string;
+    matchedSourceTerms: string[];
+  }>;
+  contextAwareConsistencyIssues: Array<{
+    segmentOrder: number;
+    entityId: string;
+    sourceTerm: string;
+    expectedTranslatedTerm: string;
+    category: string;
+    matchedSourceTerms: string[];
+  }>;
+  segments: ComparisonSegmentRow[];
+}
+
+export function getTranslationExportUrl(jobId: string): string {
+  return `${API_BASE}/translations/${encodeURIComponent(jobId)}/export`;
+}
+
+export async function getContextPreview(
+  novelId: string,
+  params: {
+    targetLanguage: string;
+    startOrder?: number;
+    endOrder?: number;
+    mode?: TranslationMode;
+    jobId?: string;
+  }
+): Promise<ContextPreviewResponse> {
+  const qs = new URLSearchParams();
+  qs.set('targetLanguage', params.targetLanguage);
+  if (params.startOrder !== undefined) qs.set('startOrder', String(params.startOrder));
+  if (params.endOrder !== undefined) qs.set('endOrder', String(params.endOrder));
+  if (params.mode) qs.set('mode', params.mode);
+  if (params.jobId) qs.set('jobId', params.jobId);
+
+  const res = await fetch(`${API_BASE}/novels/${encodeURIComponent(novelId)}/context-preview?${qs.toString()}`, {
+    credentials: 'include',
+  });
+  if (!res.ok) throw new Error(await readApiError(res, 'Failed to build context preview'));
+  return res.json();
+}
+
+export async function createComparisonJobs(
+  novelId: string,
+  targetLanguage: string,
+  provider: string,
+  model?: string,
+  apiKey?: string
+): Promise<ComparisonPairResponse> {
+  const { token, headerName } = await getAntiforgeryToken();
+  const res = await fetch(`${API_BASE}/translations/compare`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      [headerName]: token,
+    },
+    body: JSON.stringify({
+      novelId,
+      targetLanguage,
+      provider,
+      model: model || undefined,
+      apiKey: apiKey || undefined,
+    }),
+  });
+  if (!res.ok) throw new Error(await readApiError(res, 'Failed to queue comparison jobs'));
+  return res.json();
+}
+
+export async function getTranslationComparison(
+  directJobId: string,
+  contextJobId: string
+): Promise<TranslationComparisonReport> {
+  const qs = new URLSearchParams({ directJobId, contextJobId });
+  const res = await fetch(`${API_BASE}/translations/compare?${qs.toString()}`, {
+    credentials: 'include',
+  });
+  if (!res.ok) throw new Error(await readApiError(res, 'Failed to load translation comparison'));
   return res.json();
 }
 

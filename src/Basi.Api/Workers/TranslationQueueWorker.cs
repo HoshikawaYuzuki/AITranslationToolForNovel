@@ -56,19 +56,45 @@ public sealed class TranslationQueueWorker : BackgroundService
         _workerInstanceId = string.IsNullOrWhiteSpace(workerInstanceId) ? "default" : workerInstanceId;
     }
 
-    internal static int EstimatePreflightInputTokens(int batchChars, int batchCount, int contextChars, int contextCount, int glossaryChars = 0, int glossaryCount = 0)
+    internal static int EstimatePreflightInputTokens(
+        int batchChars,
+        int batchCount,
+        int contextChars,
+        int contextCount,
+        int glossaryChars = 0,
+        int glossaryCount = 0,
+        int followingChars = 0,
+        int followingCount = 0)
     {
         const int systemPromptTokens = 160;
         var glossaryOverhead = glossaryCount > 0 ? 20 + (glossaryChars / 3) + (glossaryCount * 6) : 0;
+        var followingOverhead = followingCount > 0 ? 20 + (followingChars / 3) + (followingCount * 8) : 0;
         return systemPromptTokens
             + (batchChars / 3) + (batchCount * 8)
             + (contextChars / 3) + (contextCount * 8)
-            + glossaryOverhead;
+            + glossaryOverhead
+            + followingOverhead;
     }
 
-    internal static int EstimatePreflightBatchTokens(int batchChars, int batchCount, int contextChars, int contextCount, int glossaryChars = 0, int glossaryCount = 0)
+    internal static int EstimatePreflightBatchTokens(
+        int batchChars,
+        int batchCount,
+        int contextChars,
+        int contextCount,
+        int glossaryChars = 0,
+        int glossaryCount = 0,
+        int followingChars = 0,
+        int followingCount = 0)
     {
-        var inputTokens = EstimatePreflightInputTokens(batchChars, batchCount, contextChars, contextCount, glossaryChars, glossaryCount);
+        var inputTokens = EstimatePreflightInputTokens(
+            batchChars,
+            batchCount,
+            contextChars,
+            contextCount,
+            glossaryChars,
+            glossaryCount,
+            followingChars,
+            followingCount);
         var expectedOutputTokens = Math.Max(150, (batchChars / 2) + (batchCount * 8));
         return inputTokens + expectedOutputTokens;
     }
@@ -158,6 +184,7 @@ public sealed class TranslationQueueWorker : BackgroundService
             var currentRequestCount = job.RequestCount;
             var currentActualModel = job.ActualModel;
             var runStopwatch = Stopwatch.StartNew();
+            long lastCommittedElapsedMs = 0;
 
             // F08: Register linked cancellation source for genuine in-flight cancellation
             using var jobCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -190,7 +217,8 @@ public sealed class TranslationQueueWorker : BackgroundService
                 if (pendingSegments.Count == 0)
                 {
                     var totalCount = await db.TranslatedSegments.CountAsync(ts => ts.JobId == job.Id, jobCts.Token);
-                    if (await TryFinalizeJobAsync(db, job.Id, currentLease, totalCount, totalCount > 0 ? 0 : 1, totalCount == 0 ? "Job has no segments to translate." : null, ct))
+                    var elapsedDelta = Math.Max(0L, runStopwatch.ElapsedMilliseconds - lastCommittedElapsedMs);
+                    if (await TryFinalizeJobAsync(db, job.Id, currentLease, totalCount, totalCount > 0 ? 0 : 1, totalCount == 0 ? "Job has no segments to translate." : null, ct, elapsedDelta))
                     {
                         apiKeyVault.RemoveJobKey(job.Id);
                     }
@@ -198,19 +226,28 @@ public sealed class TranslationQueueWorker : BackgroundService
                 }
 
                 var sourceLanguage = job.Novel?.SourceLanguage ?? "ja";
+                var isContextAware = job.Mode == TranslationMode.ContextAware;
                 var storyMemorySelector = scope.ServiceProvider.GetService<IStoryMemorySelector>() ?? new StoryMemorySelector();
-                var storyEntities = await db.StoryEntities
-                    .AsNoTracking()
-                    .Where(e => e.NovelId == job.NovelId && e.TargetLanguage.ToLower() == job.TargetLanguage.ToLower())
-                    .ToListAsync(jobCts.Token);
-                var sceneFacts = await db.SceneFacts
-                    .AsNoTracking()
-                    .Where(f => f.NovelId == job.NovelId && f.TargetLanguage.ToLower() == job.TargetLanguage.ToLower())
-                    .ToListAsync(jobCts.Token);
-                var speechObservations = await db.SpeechObservations
-                    .AsNoTracking()
-                    .Where(o => o.NovelId == job.NovelId && o.TargetLanguage.ToLower() == job.TargetLanguage.ToLower())
-                    .ToListAsync(jobCts.Token);
+                var contextBuilder = scope.ServiceProvider.GetService<ITranslationContextBuilder>() ?? new TranslationContextBuilder(storyMemorySelector);
+
+                List<StoryEntity> storyEntities = [];
+                List<SceneFact> sceneFacts = [];
+                List<SpeechObservation> speechObservations = [];
+                if (isContextAware)
+                {
+                    storyEntities = await db.StoryEntities
+                        .AsNoTracking()
+                        .Where(e => e.NovelId == job.NovelId && e.TargetLanguage.ToLower() == job.TargetLanguage.ToLower())
+                        .ToListAsync(jobCts.Token);
+                    sceneFacts = await db.SceneFacts
+                        .AsNoTracking()
+                        .Where(f => f.NovelId == job.NovelId && f.TargetLanguage.ToLower() == job.TargetLanguage.ToLower())
+                        .ToListAsync(jobCts.Token);
+                    speechObservations = await db.SpeechObservations
+                        .AsNoTracking()
+                        .Where(o => o.NovelId == job.NovelId && o.TargetLanguage.ToLower() == job.TargetLanguage.ToLower())
+                        .ToListAsync(jobCts.Token);
+                }
 
                 var effectiveRunDuration = RunDurationOverrideForTesting ?? MaxJobRunDuration;
 
@@ -313,64 +350,118 @@ public sealed class TranslationQueueWorker : BackgroundService
                         }
                     }
 
-                    // Fetch recent context with budget (F07: capped at MaxContextChars)
-                    var minOrder = batch[0].Order;
-                    var contextCandidates = await db.TranslatedSegments
-                        .AsNoTracking()
-                        .Where(ts => ts.JobId == job.Id && ts.Status == SegmentStatus.Completed && ts.Order < minOrder)
-                        .OrderByDescending(ts => ts.Order)
-                        .Take(3)
-                        .Select(ts => new ContextSegmentItem(ts.Order, ts.SourceText, ts.TranslatedText ?? string.Empty))
-                        .ToListAsync(jobCts.Token);
-
-                    var contextHistory = new List<ContextSegmentItem>();
+                    // BASI-005: Build mode-aware context window & Story Memory Lite payload
+                    List<ContextSegmentItem> contextHistory;
+                    List<FollowingContextItem> followingContext;
+                    List<GlossaryContextItem> glossaryTerms;
+                    List<SceneFactContextItem> selectedSceneFacts;
+                    List<SpeechObservationContextItem> selectedSpeechObs;
                     var totalContextChars = 0;
-                    foreach (var ctxSeg in contextCandidates)
+                    var followingChars = 0;
+                    var storyChars = 0;
+                    var storyItemCount = 0;
+
+                    if (isContextAware)
                     {
-                        if (totalContextChars + ctxSeg.TranslatedText.Length <= MaxContextChars)
-                        {
-                            contextHistory.Add(ctxSeg);
-                            totalContextChars += ctxSeg.TranslatedText.Length;
-                        }
+                        var minOrder = batch[0].Order;
+                        var maxOrder = batch[^1].Order;
+
+                        var precedingCandidates = await db.TranslatedSegments
+                            .AsNoTracking()
+                            .Where(ts => ts.JobId == job.Id && ts.Order < minOrder)
+                            .OrderByDescending(ts => ts.Order)
+                            .Take(TranslationContextBuilder.DefaultMaxPrecedingSegments)
+                            .Select(ts => new ContextWindowSegment(
+                                ts.Order,
+                                ts.SourceText,
+                                ts.TranslatedText,
+                                ts.Status == SegmentStatus.Completed && !string.IsNullOrWhiteSpace(ts.TranslatedText)))
+                            .ToListAsync(jobCts.Token);
+
+                        var followingCandidates = await db.TranslatedSegments
+                            .AsNoTracking()
+                            .Where(ts => ts.JobId == job.Id && ts.Order > maxOrder)
+                            .OrderBy(ts => ts.Order)
+                            .Take(TranslationContextBuilder.DefaultMaxFollowingSegments)
+                            .Select(ts => new ContextWindowSegment(
+                                ts.Order,
+                                ts.SourceText,
+                                null,
+                                false))
+                            .ToListAsync(jobCts.Token);
+
+                        var windowSegments = precedingCandidates
+                            .Concat(batch.Select(b => new ContextWindowSegment(b.Order, b.SourceText, null, false)))
+                            .Concat(followingCandidates)
+                            .ToList();
+
+                        var builtCtx = contextBuilder.Build(new ContextBuildRequest(
+                            TranslationMode.ContextAware,
+                            windowSegments,
+                            batch.Select(b => b.Order).ToList(),
+                            storyEntities,
+                            sceneFacts,
+                            speechObservations,
+                            MaxPrecedingSegments: TranslationContextBuilder.DefaultMaxPrecedingSegments,
+                            MaxPrecedingChars: MaxContextChars,
+                            MaxFollowingSegments: TranslationContextBuilder.DefaultMaxFollowingSegments,
+                            MaxFollowingChars: TranslationContextBuilder.DefaultMaxFollowingChars));
+
+                        contextHistory = builtCtx.PrecedingContext
+                            .Select(p => new ContextSegmentItem(p.Order, p.SourceText, p.TranslatedText ?? string.Empty, !p.HasTranslation))
+                            .ToList();
+                        followingContext = builtCtx.FollowingContext.ToList();
+                        glossaryTerms = builtCtx.GlossaryTerms.ToList();
+                        selectedSceneFacts = builtCtx.SceneFacts.ToList();
+                        selectedSpeechObs = builtCtx.SpeechObservations.ToList();
+                        totalContextChars = builtCtx.PrecedingChars;
+                        followingChars = builtCtx.FollowingChars;
+                        storyChars = builtCtx.StoryMemoryChars;
+                        storyItemCount = builtCtx.StoryMemoryItemCount;
                     }
-                    contextHistory.Reverse();
-
-                    // BASI-004: Select batch-relevant bounded Story Memory Lite context (Confirmed/Provisional only)
-                    var batchSourceTexts = batch.Select(b => b.SourceText).ToList();
-                    var glossaryTerms = storyMemorySelector.SelectForBatch(
-                        storyEntities,
-                        batchSourceTexts,
-                        contextHistory.Select(c => c.SourceText).ToList());
-                    var selectedSceneFacts = storyMemorySelector.SelectSceneFactsForBatch(
-                        sceneFacts,
-                        batch.Select(b => b.Order).ToList(),
-                        batchSourceTexts);
-                    var selectedSpeechObs = storyMemorySelector.SelectSpeechObservationsForBatch(
-                        speechObservations,
-                        batchSourceTexts,
-                        glossaryTerms);
-
-                    var storyChars = glossaryTerms.Sum(StoryMemorySelector.EstimatePromptLineLength)
-                        + selectedSceneFacts.Sum(StoryMemorySelector.EstimateSceneFactLineLength)
-                        + selectedSpeechObs.Sum(StoryMemorySelector.EstimateSpeechObservationLineLength);
-                    var storyItemCount = glossaryTerms.Count + selectedSceneFacts.Count + selectedSpeechObs.Count;
+                    else
+                    {
+                        contextHistory = [];
+                        followingContext = [];
+                        glossaryTerms = [];
+                        selectedSceneFacts = [];
+                        selectedSpeechObs = [];
+                    }
 
                     // F07: Preflight token budget check & output cap BEFORE dispatching provider request
                     var remainingBudget = Math.Max(0, MaxJobTotalTokens - currentTotalTokens);
-                    var estimatedInputTokens = EstimatePreflightInputTokens(accumulatedChars, batch.Count, totalContextChars, contextHistory.Count, storyChars, storyItemCount);
-                    var estimatedBatchTokens = EstimatePreflightBatchTokens(accumulatedChars, batch.Count, totalContextChars, contextHistory.Count, storyChars, storyItemCount);
+                    var estimatedInputTokens = EstimatePreflightInputTokens(
+                        accumulatedChars,
+                        batch.Count,
+                        totalContextChars,
+                        contextHistory.Count,
+                        storyChars,
+                        storyItemCount,
+                        followingChars,
+                        followingContext.Count);
+                    var estimatedBatchTokens = EstimatePreflightBatchTokens(
+                        accumulatedChars,
+                        batch.Count,
+                        totalContextChars,
+                        contextHistory.Count,
+                        storyChars,
+                        storyItemCount,
+                        followingChars,
+                        followingContext.Count);
                     if (currentTotalTokens + estimatedBatchTokens > MaxJobTotalTokens)
                     {
                         _logger.LogWarning(
                             "Job {JobId} stopped by preflight token budget check: estimated batch tokens ({Estimated}) exceed remaining budget ({Remaining} of {Budget}).",
                             job.Id, estimatedBatchTokens, remainingBudget, MaxJobTotalTokens);
+                        var budgetElapsedDelta = Math.Max(0L, runStopwatch.ElapsedMilliseconds - lastCommittedElapsedMs);
                         await TryFencedFailJobAsync(
                             db,
                             job.Id,
                             currentLease,
                             $"Job exceeded total token budget of {MaxJobTotalTokens:N0} tokens (preflight estimated {estimatedBatchTokens:N0} tokens exceed remaining {remainingBudget:N0}).",
                             apiKeyVault,
-                            ct);
+                            ct,
+                            budgetElapsedDelta);
                         return true;
                     }
 
@@ -378,7 +469,8 @@ public sealed class TranslationQueueWorker : BackgroundService
                     if (remainingRunTimeForCall <= TimeSpan.Zero)
                     {
                         _logger.LogWarning("Job {JobId} exceeded active processing time limit ({Duration}) before provider dispatch.", job.Id, effectiveRunDuration);
-                        await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded maximum processing time budget of {effectiveRunDuration.TotalMinutes:0.##} minutes.", apiKeyVault, ct);
+                        var timeElapsedDelta = Math.Max(0L, runStopwatch.ElapsedMilliseconds - lastCommittedElapsedMs);
+                        await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded maximum processing time budget of {effectiveRunDuration.TotalMinutes:0.##} minutes.", apiKeyVault, ct, timeElapsedDelta);
                         return true;
                     }
 
@@ -426,10 +518,13 @@ public sealed class TranslationQueueWorker : BackgroundService
                             maxOutputTokensForRequest,
                             glossaryTerms,
                             selectedSceneFacts,
-                            selectedSpeechObs);
+                            selectedSpeechObs,
+                            followingContext);
 
                         var commitLease = NextLeaseTimestamp(currentLease);
                         var nextActualModel = !string.IsNullOrWhiteSpace(batchResult.ModelUsed) ? batchResult.ModelUsed : currentActualModel;
+                        var batchElapsedNow = runStopwatch.ElapsedMilliseconds;
+                        var batchDurationDelta = Math.Max(0L, batchElapsedNow - lastCommittedElapsedMs);
                         var committed = await TryCommitBatchWithUsageAsync(
                             db,
                             job.Id,
@@ -441,13 +536,15 @@ public sealed class TranslationQueueWorker : BackgroundService
                             nextActualModel,
                             batch,
                             (segs, ts) => ApplySuccessToBatchSegments(segs, batchResult, ts),
-                            ct);
+                            ct,
+                            batchDurationDelta);
                         if (!committed)
                         {
                             _logger.LogWarning("Lost lease or cancelled for job {JobId}; discarding stale worker batch results.", job.Id);
                             return true;
                         }
 
+                        lastCommittedElapsedMs = batchElapsedNow;
                         currentLease = commitLease;
                         currentTotalTokens += batchResult.TotalTokens;
                         currentActualModel = nextActualModel;
@@ -457,7 +554,8 @@ public sealed class TranslationQueueWorker : BackgroundService
                         if (currentTotalTokens >= MaxJobTotalTokens && segmentIndex < pendingSegments.Count)
                         {
                             _logger.LogWarning("Job {JobId} reached total token budget ({Budget}) after batch completion. Halting remaining segments.", job.Id, MaxJobTotalTokens);
-                            await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded total token budget of {MaxJobTotalTokens:N0} tokens.", apiKeyVault, ct);
+                            var postBudgetDelta = Math.Max(0L, runStopwatch.ElapsedMilliseconds - lastCommittedElapsedMs);
+                            await TryFencedFailJobAsync(db, job.Id, currentLease, $"Job exceeded total token budget of {MaxJobTotalTokens:N0} tokens.", apiKeyVault, ct, postBudgetDelta);
                             return true;
                         }
                     }
@@ -501,6 +599,8 @@ public sealed class TranslationQueueWorker : BackgroundService
 
                         var failLease = NextLeaseTimestamp(currentLease);
                         var nextActualModel = !string.IsNullOrWhiteSpace(ex.ModelUsed) ? ex.ModelUsed : currentActualModel;
+                        var failElapsedNow = runStopwatch.ElapsedMilliseconds;
+                        var failDurationDelta = Math.Max(0L, failElapsedNow - lastCommittedElapsedMs);
                         var committed = await TryCommitBatchWithUsageAsync(
                             db,
                             job.Id,
@@ -512,12 +612,14 @@ public sealed class TranslationQueueWorker : BackgroundService
                             nextActualModel,
                             batch,
                             (segs, ts) => ApplyFailureToBatchSegments(segs, sanitizedError, ts),
-                            ct);
+                            ct,
+                            failDurationDelta);
                         if (!committed)
                         {
                             _logger.LogWarning("Lost lease for job {JobId}; discarding stale batch error state.", job.Id);
                             return true;
                         }
+                        lastCommittedElapsedMs = failElapsedNow;
                         currentLease = failLease;
                         currentTotalTokens += ex.TotalTokens;
                         currentActualModel = nextActualModel;
@@ -529,6 +631,8 @@ public sealed class TranslationQueueWorker : BackgroundService
                         _logger.LogError("Failed to translate batch starting at order {Order} for job {JobId}: {ErrorMessage}", batch[0].Order, job.Id, sanitizedError);
 
                         var failLease = NextLeaseTimestamp(currentLease);
+                        var failElapsedNow = runStopwatch.ElapsedMilliseconds;
+                        var failDurationDelta = Math.Max(0L, failElapsedNow - lastCommittedElapsedMs);
                         var committed = await TryCommitBatchWithUsageAsync(
                             db,
                             job.Id,
@@ -540,12 +644,14 @@ public sealed class TranslationQueueWorker : BackgroundService
                             currentActualModel,
                             batch,
                             (segs, ts) => ApplyFailureToBatchSegments(segs, sanitizedError, ts),
-                            ct);
+                            ct,
+                            failDurationDelta);
                         if (!committed)
                         {
                             _logger.LogWarning("Lost lease for job {JobId}; discarding stale batch error state.", job.Id);
                             return true;
                         }
+                        lastCommittedElapsedMs = failElapsedNow;
                         currentLease = failLease;
                         currentBatch = null;
                     }
@@ -559,7 +665,8 @@ public sealed class TranslationQueueWorker : BackgroundService
                         .CountAsync(ts => ts.JobId == job.Id && ts.Status != SegmentStatus.Completed, ct);
 
                     var errorMsg = finalUncompletedCount == 0 ? null : $"{finalUncompletedCount} segment(s) failed translation.";
-                    var finalized = await TryFinalizeJobAsync(db, job.Id, currentLease, totalCount, finalUncompletedCount, errorMsg, ct);
+                    var finalDurationDelta = Math.Max(0L, runStopwatch.ElapsedMilliseconds - lastCommittedElapsedMs);
+                    var finalized = await TryFinalizeJobAsync(db, job.Id, currentLease, totalCount, finalUncompletedCount, errorMsg, ct, finalDurationDelta);
                     if (finalized)
                     {
                         apiKeyVault.RemoveJobKey(job.Id);
@@ -696,7 +803,8 @@ public sealed class TranslationQueueWorker : BackgroundService
         DateTime currentLease,
         string errorMessage,
         IApiKeyVault apiKeyVault,
-        CancellationToken ct)
+        CancellationToken ct,
+        long durationDeltaMs = 0)
     {
         var nextLease = NextLeaseTimestamp(currentLease);
         if (db.Database.IsRelational())
@@ -706,6 +814,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(j => j.Status, JobStatus.Failed)
                     .SetProperty(j => j.ErrorMessage, errorMessage)
+                    .SetProperty(j => j.ProcessingDurationMs, j => j.ProcessingDurationMs + durationDeltaMs)
                     .SetProperty(j => j.UpdatedAt, nextLease), ct);
             if (rows > 0) apiKeyVault.RemoveJobKey(jobId);
             return rows > 0;
@@ -717,6 +826,7 @@ public sealed class TranslationQueueWorker : BackgroundService
         if (entity == null || entity.Status != JobStatus.Processing || entity.UpdatedAt != currentLease) return false;
         entity.Status = JobStatus.Failed;
         entity.ErrorMessage = errorMessage;
+        entity.ProcessingDurationMs += durationDeltaMs;
         entity.UpdatedAt = nextLease;
         await fenceDb.SaveChangesAsync(ct);
         apiKeyVault.RemoveJobKey(jobId);
@@ -825,7 +935,8 @@ public sealed class TranslationQueueWorker : BackgroundService
         string? actualModel,
         IReadOnlyList<TranslatedSegment> batch,
         Action<IReadOnlyList<TranslatedSegment>, DateTime> applySegments,
-        CancellationToken ct)
+        CancellationToken ct,
+        long durationDeltaMs = 0)
     {
         if (db.Database.IsRelational())
         {
@@ -837,6 +948,7 @@ public sealed class TranslationQueueWorker : BackgroundService
                     .SetProperty(j => j.PromptTokens, j => j.PromptTokens + promptDelta)
                     .SetProperty(j => j.CompletionTokens, j => j.CompletionTokens + completionDelta)
                     .SetProperty(j => j.TotalTokens, j => j.TotalTokens + totalDelta)
+                    .SetProperty(j => j.ProcessingDurationMs, j => j.ProcessingDurationMs + durationDeltaMs)
                     .SetProperty(j => j.ActualModel, actualModel), ct);
 
             if (rows == 0)
@@ -878,6 +990,7 @@ public sealed class TranslationQueueWorker : BackgroundService
         entity.PromptTokens += promptDelta;
         entity.CompletionTokens += completionDelta;
         entity.TotalTokens += totalDelta;
+        entity.ProcessingDurationMs += durationDeltaMs;
         if (!string.IsNullOrWhiteSpace(actualModel)) entity.ActualModel = actualModel;
         entity.CompletedSegments = completed;
         entity.UpdatedAt = nextLease;
@@ -970,7 +1083,8 @@ public sealed class TranslationQueueWorker : BackgroundService
         int totalSegments,
         int finalUncompletedCount,
         string? errorMessage,
-        CancellationToken ct)
+        CancellationToken ct,
+        long durationDeltaMs = 0)
     {
         var nextLease = NextLeaseTimestamp(currentLease);
         var targetStatus = finalUncompletedCount == 0 ? JobStatus.Completed : JobStatus.Failed;
@@ -984,12 +1098,14 @@ public sealed class TranslationQueueWorker : BackgroundService
                         .SetProperty(j => j.Status, JobStatus.Completed)
                         .SetProperty(j => j.CompletedSegments, totalSegments)
                         .SetProperty(j => j.ErrorMessage, (string?)null)
+                        .SetProperty(j => j.ProcessingDurationMs, j => j.ProcessingDurationMs + durationDeltaMs)
                         .SetProperty(j => j.UpdatedAt, nextLease), ct)
                 : await db.TranslationJobs
                     .Where(j => j.Id == jobId && j.Status == JobStatus.Processing && j.UpdatedAt == currentLease)
                     .ExecuteUpdateAsync(s => s
                         .SetProperty(j => j.Status, JobStatus.Failed)
                         .SetProperty(j => j.ErrorMessage, errorMessage)
+                        .SetProperty(j => j.ProcessingDurationMs, j => j.ProcessingDurationMs + durationDeltaMs)
                         .SetProperty(j => j.UpdatedAt, nextLease), ct);
 
             return rows > 0;
@@ -1009,6 +1125,7 @@ public sealed class TranslationQueueWorker : BackgroundService
         {
             entity.ErrorMessage = errorMessage;
         }
+        entity.ProcessingDurationMs += durationDeltaMs;
         entity.UpdatedAt = nextLease;
         await fenceDb.SaveChangesAsync(ct);
         return true;

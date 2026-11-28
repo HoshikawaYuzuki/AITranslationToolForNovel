@@ -13,15 +13,18 @@
     getTranslationJobs,
     getTranslationJob,
     cancelTranslationJob,
+    getTranslationExportUrl,
     type HealthResponse,
     type UserResponse,
     type UploadResponse,
     type ApiKeyStatus,
     type NovelSummary,
     type TranslationJobSummary,
-    type TranslationJobDetail
+    type TranslationJobDetail,
+    type TranslationMode
   } from '$lib/api/client';
   import StoryMemoryPanel from '$lib/components/StoryMemoryPanel.svelte';
+  import ContextComparisonPanel from '$lib/components/ContextComparisonPanel.svelte';
 
   // Health state
   let health = $state<HealthResponse | null>(null);
@@ -55,6 +58,7 @@
   let targetLanguage = $state('vi');
   let translationProvider = $state<'gemini' | 'openai' | 'mock'>('mock');
   let translationModel = $state('mock-v1');
+  let translationMode = $state<TranslationMode>('ContextAware');
   let translationLoading = $state(false);
   let translationError = $state<string | null>(null);
   let jobApiKeyInput = $state('');
@@ -272,7 +276,8 @@
         targetLanguage.trim(),
         translationProvider,
         translationModel.trim(),
-        jobApiKeyInput.trim() || undefined
+        jobApiKeyInput.trim() || undefined,
+        translationMode
       );
       jobApiKeyInput = '';
       await fetchTranslationJobs();
@@ -751,7 +756,7 @@
             </div>
           </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label for="aiProvider" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                 AI Provider
@@ -778,6 +783,20 @@
                 bind:value={translationModel}
                 class="w-full px-3 py-2 border border-gray-300 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none font-mono"
               />
+            </div>
+
+            <div>
+              <label for="translationMode" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                Translation Mode
+              </label>
+              <select
+                id="translationMode"
+                bind:value={translationMode}
+                class="w-full px-3 py-2 border border-gray-300 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
+              >
+                <option value="ContextAware">Context-Aware (BASI Story Memory + Window)</option>
+                <option value="Direct">Direct Baseline (No Story Memory / Context)</option>
+              </select>
             </div>
           </div>
 
@@ -829,6 +848,20 @@
           activeJobId={activeJobDetail?.novelId === selectedNovel.id ? activeJobDetail.id : null}
         />
       {/key}
+      {#key selectedNovel.id}
+        <ContextComparisonPanel
+          novelId={selectedNovel.id}
+          novelTitle={selectedNovel.title}
+          novelSegmentCount={selectedNovel.segmentCount}
+          {targetLanguage}
+          provider={translationProvider}
+          model={translationModel}
+          apiKeyInput={jobApiKeyInput}
+          {jobs}
+          activeJobId={activeJobDetail?.novelId === selectedNovel.id ? activeJobDetail.id : null}
+          onJobsChanged={fetchTranslationJobs}
+        />
+      {/key}
     {/if}
 
     <!-- Active Translation Job Status & Bilingual Reader -->
@@ -836,8 +869,16 @@
       <section class="rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-6 shadow-sm space-y-6">
         <div class="flex flex-wrap items-center justify-between gap-4 border-b border-gray-100 dark:border-gray-800 pb-4">
           <div>
-            <div class="flex items-center gap-3">
+            <div class="flex flex-wrap items-center gap-2">
               <h2 class="text-xl font-semibold">Translation Job</h2>
+              <span class="px-2 py-0.5 rounded text-xs font-medium bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                {activeJobDetail.mode ?? 'ContextAware'}
+              </span>
+              {#if activeJobDetail.promptVersion}
+                <span class="px-2 py-0.5 rounded text-[11px] font-mono bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400">
+                  {activeJobDetail.promptVersion}
+                </span>
+              {/if}
               <!-- State Machine Status Badge -->
               {#if activeJobDetail.status === 'Queued'}
                 <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-300 animate-pulse">
@@ -866,10 +907,22 @@
                 </span>
               {/if}
             </div>
-            <div class="text-xs text-gray-500 font-mono mt-1">ID: {activeJobDetail.id}</div>
+            <div class="text-xs text-gray-500 font-mono mt-1">
+              ID: {activeJobDetail.id}
+              {#if activeJobDetail.processingDurationMs !== undefined}
+                · Duration: {activeJobDetail.processingDurationMs} ms
+              {/if}
+            </div>
           </div>
 
           <div class="flex items-center gap-2">
+            <a
+              href={getTranslationExportUrl(activeJobDetail.id)}
+              download
+              class="px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-300 text-blue-700 hover:bg-blue-50 dark:border-blue-800 dark:text-blue-300 dark:hover:bg-blue-950/40 transition-colors"
+            >
+              Download TXT
+            </a>
             <button
               onclick={refreshActiveJob}
               class="px-3 py-1.5 text-xs font-medium rounded-lg border border-gray-300 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
@@ -1020,6 +1073,7 @@
             <thead class="bg-gray-50 dark:bg-gray-800 text-xs text-gray-500 uppercase">
               <tr>
                 <th class="px-4 py-2">Job ID</th>
+                <th class="px-4 py-2">Mode</th>
                 <th class="px-4 py-2">Target</th>
                 <th class="px-4 py-2">Provider</th>
                 <th class="px-4 py-2">Status</th>
@@ -1031,6 +1085,7 @@
               {#each jobs as j (j.id)}
                 <tr class="hover:bg-gray-50/50 dark:hover:bg-gray-800/50">
                   <td class="px-4 py-2.5 font-mono text-xs">{j.id.slice(0, 8)}…</td>
+                  <td class="px-4 py-2.5 text-xs font-medium">{j.mode ?? 'ContextAware'}</td>
                   <td class="px-4 py-2.5 font-medium">{j.targetLanguage.toUpperCase()}</td>
                   <td class="px-4 py-2.5 text-xs">{j.provider} ({j.model})</td>
                   <td class="px-4 py-2.5">
@@ -1039,13 +1094,20 @@
                     </span>
                   </td>
                   <td class="px-4 py-2.5 text-xs">{j.completedSegments}/{j.totalSegments}</td>
-                  <td class="px-4 py-2.5">
+                  <td class="px-4 py-2.5 space-x-3">
                     <button
                       onclick={() => selectJob(j.id)}
                       class="text-xs text-blue-600 hover:text-blue-800 dark:text-blue-400 font-medium"
                     >
                       View
                     </button>
+                    <a
+                      href={getTranslationExportUrl(j.id)}
+                      download
+                      class="text-xs text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200 font-medium"
+                    >
+                      TXT
+                    </a>
                   </td>
                 </tr>
               {/each}

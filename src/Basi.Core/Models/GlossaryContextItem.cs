@@ -23,3 +23,19 @@ public sealed record SpeechObservationContextItem(
     string? PronounStyle,
     string Observation,
     string Status);
+
+public sealed record FollowingContextItem(
+    int Order,
+    string SourceText);
+
+public sealed record ContextWindowSegment(
+    int Order,
+    string SourceText,
+    string? TranslatedText,
+    bool IsCompleted);
+
+public sealed record ContextSegmentSnapshot(
+    int Order,
+    string SourceText,
+    string? TranslatedText,
+    bool HasTranslation);
